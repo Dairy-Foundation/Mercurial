@@ -1,0 +1,3 @@
+a source is a publisher
+a sink is a subscriber
+a channel or transport holds messages

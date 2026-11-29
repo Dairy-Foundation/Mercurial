@@ -1,0 +1,18 @@
+aiming to transplant the old stuff onto a new process calculus
+
+processes, schedulers, etc are now the core of the framework,
+rather than continuation builders
+
+a process should be cooperative (unfortunately),
+and simply loop once and yields back to the scheduler
+
+processes can suspend themselves,
+removing themselves from the scheduler until something wakes them up,
+this is slightly expensive, so shouldn't be done while there is work to do
+
+channels are done, they are perfect
+
+it should be easy to make your own process types,
+with varying levels of customisation
+
+pad channel fields to put them on different cache lines
