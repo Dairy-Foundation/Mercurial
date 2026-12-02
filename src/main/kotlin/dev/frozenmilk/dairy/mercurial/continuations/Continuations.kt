@@ -487,7 +487,7 @@ object Continuations {
 
         @JvmField
         val all = function<WBT.Tree<out Fiberous<*>>?, Any?> { _, fibers ->
-            waitUntil { Fiberous.Set.all(fibers()) { !it.fiber.status.alive } }
+            waitUntil { !Fiberous.Set.any(fibers()) { it.fiber.status.alive } }
         }
 
         @JvmField
@@ -570,11 +570,13 @@ object Continuations {
 
     @JvmStatic
     @Contract(pure = true)
-    fun race(vararg spawns: Builder<*>) = expression {
-        val fibers = o(spawn.link(*spawns))
-        !(await.any * fibers)
-        interrupt.all * fibers
-    }
+    fun race(vararg spawns: Builder<*>): Builder<Any?> =
+        if (spawns.isEmpty()) noop
+        else expression {
+            val fibers = o(spawn.link(*spawns))
+            !(await.any * fibers)
+            interrupt.all * fibers
+        }
 
     //
     // deadline

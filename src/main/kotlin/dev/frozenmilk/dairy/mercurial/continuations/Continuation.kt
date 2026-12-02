@@ -246,8 +246,7 @@ interface Continuation {
                 override fun compile(
                     trace: Cons<StackTraceElement>?,
                     k: Continuation,
-                ) = if (spawns.isEmpty()) k
-                else Set<T>(
+                ) = Set<T>(
                     this.trace + trace,
                     spawns.map(Continuation.Builder<T>::compile),
                     flag,
