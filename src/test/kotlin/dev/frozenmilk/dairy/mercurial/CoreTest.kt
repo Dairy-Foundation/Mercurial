@@ -2,6 +2,8 @@ package dev.frozenmilk.dairy.mercurial
 
 import dev.frozenmilk.dairy.mercurial.messaging.Down
 import dev.frozenmilk.dairy.mercurial.messaging.Port
+import dev.frozenmilk.dairy.mercurial.messaging.Port.Optional.*
+import dev.frozenmilk.dairy.mercurial.messaging.Port.Senders.*
 import dev.frozenmilk.dairy.mercurial.messaging.Source
 import dev.frozenmilk.dairy.mercurial.processes.Adapter
 import dev.frozenmilk.dairy.mercurial.processes.ClockDaemon
@@ -75,11 +77,11 @@ class Publisher : Reactive("publisher") {
 
 class Subscriber(
     name: String = "subscriber",
-    optional: Port.Optional = Port.Optional.Required,
-    senders: Port.Senders = Port.Senders.Single,
+    optional: Port.Optional = Required,
+    senders: Port.Senders = Single,
 ) : Reactive(name) {
-    val input = eventPort<Int>("input", optional, senders)
-    val latest = signalPort<String>("latest", Port.Optional.Optional)
+    val input by eventPort<Int>(optional, senders)
+    val latest by signalPort<String>(Optional)
     val received: MutableList<Int> = Collections.synchronizedList(ArrayList())
     val latestSeen: MutableList<String> = Collections.synchronizedList(ArrayList())
 
@@ -90,7 +92,7 @@ class Subscriber(
 }
 
 class Watcher : Reactive("watcher") {
-    val downs = eventPort<Down>("downs", Port.Optional.Optional, Port.Senders.Multiple)
+    val downs = eventPort<Down>("downs", Optional, Multiple)
     val seen: MutableList<Down> = Collections.synchronizedList(ArrayList())
 
     init {
@@ -125,7 +127,7 @@ class Switcher : StateMachine("switcher") {
 
 /** Collects a state machine's mode labels. */
 class LabelLog : Reactive("labels") {
-    val port = signalPort<String>("labels", Port.Optional.Optional)
+    val port = signalPort<String>("labels", Optional)
     val seen: MutableList<String> = Collections.synchronizedList(ArrayList())
 
     init {
@@ -134,7 +136,7 @@ class LabelLog : Reactive("labels") {
 }
 
 class Ticks : Reactive("ticks") {
-    val ticks = eventPort<ClockDaemon.Tick>("ticks", Port.Optional.Optional)
+    val ticks = eventPort<ClockDaemon.Tick>("ticks", Optional)
     val count = AtomicInteger()
 
     init {
@@ -243,7 +245,7 @@ class CoreTest {
     @Test
     fun singleSenderPortHandsOver() {
         val (a, b, sub) = scope.build {
-            Triple(Publisher(), Publisher(), Subscriber(optional = Port.Optional.Optional))
+            Triple(Publisher(), Publisher(), Subscriber(optional = Optional))
         }
         val first = scope.connect(a.out, sub.input)
         try {
@@ -289,7 +291,7 @@ class CoreTest {
 
     @Test
     fun connectingToADeadSourceDoesNothing() {
-        val (pub, sub) = scope.build { Publisher() to Subscriber(optional = Port.Optional.Optional) }
+        val (pub, sub) = scope.build { Publisher() to Subscriber(optional = Optional) }
         pub.kill()
         eventually(what = "the publisher to exit") { pub.exited }
         scope.connect(pub.out, sub.input)
