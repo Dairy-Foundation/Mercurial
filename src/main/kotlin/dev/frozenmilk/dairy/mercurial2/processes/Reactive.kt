@@ -4,6 +4,7 @@ import dev.frozenmilk.dairy.mercurial2.messaging.EventPort
 import dev.frozenmilk.dairy.mercurial2.messaging.EventSource
 import dev.frozenmilk.dairy.mercurial2.messaging.Handler
 import dev.frozenmilk.dairy.mercurial2.messaging.MPSC
+import dev.frozenmilk.dairy.mercurial2.messaging.MPSCSink
 import dev.frozenmilk.dairy.mercurial2.messaging.Port
 import dev.frozenmilk.dairy.mercurial2.messaging.Port.Optional.Required
 import dev.frozenmilk.dairy.mercurial2.messaging.Port.Senders.Single
@@ -11,7 +12,10 @@ import dev.frozenmilk.dairy.mercurial2.messaging.SignalPort
 import dev.frozenmilk.dairy.mercurial2.messaging.SignalSource
 import dev.frozenmilk.dairy.mercurial2.messaging.Sink
 import dev.frozenmilk.dairy.mercurial2.messaging.Source
-import dev.frozenmilk.dairy.mercurial2.processes.Reactive.SchedulingState.*
+import dev.frozenmilk.dairy.mercurial2.processes.Reactive.SchedulingState.Dirty
+import dev.frozenmilk.dairy.mercurial2.processes.Reactive.SchedulingState.Idle
+import dev.frozenmilk.dairy.mercurial2.processes.Reactive.SchedulingState.Running
+import dev.frozenmilk.dairy.mercurial2.processes.Reactive.SchedulingState.Scheduled
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.properties.PropertyDelegateProvider
 import kotlin.properties.ReadOnlyProperty
@@ -32,9 +36,9 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
         const val CLOCK_RATE = 16
     }
 
-    enum class SchedulingState { NEW, IDLE, SCHEDULED, RUNNING, DIRTY, EXITED }
+    enum class SchedulingState { Idle, Scheduled, Running, Dirty }
 
-    private val state = AtomicReference(NEW)
+    private val state = AtomicReference(Idle)
 
     // we can only have 64 sinks, so these are the accompanying handlers
     private val handlers = arrayOfNulls<Handler<Any>>(64)
@@ -52,7 +56,7 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
     private var roundRobinStart = 0
 
     // standard work channel
-    private val work = MPSC<Runnable>(this)
+    private val work = MPSCSink<Runnable>(this)
 
     init {
         listen(work, Runnable::run)
@@ -62,59 +66,81 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
     // lifecycle
     //
 
+    // TODO: probably remove
     private fun applyInterest() {
         if (updateInterest(listenMask or watchMask)) wake()
     }
 
-    // TODO: can also be in context during the constructor
-    override fun inContext(): Boolean = run {
-        val worker = Thread.currentThread() as? ReactiveDispatcher.Worker
-        worker !== null && worker.inContext(this)
-    }
-
     override fun wake() {
+        if (!alive) return
         when (state.get()) {
-            IDLE -> {
-                if (state.compareAndSet(IDLE, SCHEDULED))
-                    // TODO: dispatch this
-                    TODO()
-                    //scope.dispatcher.
+            Idle -> {
+                if (state.compareAndSet(Idle, Scheduled)) {
+                    scope.dispatcher.dispatch(this)
+                }
             }
-            RUNNING -> state.compareAndSet(RUNNING, DIRTY)
+
+            Running -> state.compareAndSet(Running, Dirty)
             else -> {}
         }
     }
 
-    internal fun runUntil() : Boolean {
+    // TODO: maybe remove the mask
+    private fun nextReady(mask: Long): Sink<*>? {
+        val interest = interest
+        while (true) {
+            val bits = (interest and mask).shl(roundRobinStart)
+            val slot = (bits.countTrailingZeroBits() + roundRobinStart) and 63
+            roundRobinStart = (slot + 1) and 63
+            val sink = sink(slot) ?: return null
+            if (sink.isNotEmpty()) return sink
+        }
+    }
+
+    internal fun runUntil(deadline: Long) {
+        // handle control instructions first
+        applyControl()
         // the number of remaining messages before we check the clock
         var clock = CLOCK_RATE
         while (true) {
-            state.set(RUNNING)
-            // TODO: set state to running, we reset to running every time
-            //  if it was dirty, then we will discover so when we obtain a slot
-            //  if it was not dirty, then we will return
-            //  because we always send the message before calling wake()
-            //  we know we can't get a race
-            // TODO: find the next slot with a handler or return true
-            val slot: Int = 0 // nextReady(always.mask or (mode?.table?.mask ?: 0L)) ?: return true
+            // set state to running, we reset to running every time
+            // if it was dirty, then we will discover so when we obtain a slot
+            // if it was not dirty, then we will return
+            // because we always send the message before calling wake()
+            // we know we can't get a race
+            state.set(Running)
+            // mask all
+            val sink = nextReady(0L.inv())
             // nothing here to see
-            if (slot == -1) {
-                afterMessages()
-                return true
+            if (sink === null) {
+                // if we are not dirty, then we can finish
+                if (state.compareAndSet(Running, Idle)) {
+                    // we are finished!
+                    afterTurn()
+                    return
+                }
+                // if we got a message in that short time, try to get it
+                else continue
             }
-            val sink = sink(slot)!!
             var n = 0
             while (n < BATCH_RATE) {
                 // if the handler isn't there, move on
-                val h = handlers[slot] ?: break
+                val h = handlers[sink.slot] ?: break
                 val msg = sink.poll() ?: break
                 h.handle(msg)
                 // TODO:
                 // pendingMode?.let { pendingMode = null; applyMode(it) }
                 if (--clock == 0) {
-                    if (System.nanoTime() >= deadline || killRequested) {
-                        afterMessages()
-                        return false
+                    applyControl()
+                    if (!alive) return
+                    if (System.nanoTime() >= deadline) {
+                        // we ran out of time,
+                        // run afterTurn anyway
+                        // and then dispatch
+                        afterTurn()
+                        state.set(Scheduled)
+                        scope.dispatcher.dispatch(this)
+                        return
                     }
                     clock = CLOCK_RATE
                 }
@@ -131,7 +157,7 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
         work.send(f)
     }
 
-    open fun afterMessages() {}
+    open fun afterTurn() {}
 
     //
     // ports
@@ -155,7 +181,7 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
         optional: Port.Optional = Required,
         senders: Port.Senders = Single,
     ) = PropertyDelegateProvider { thisRef: Reactive, property ->
-        require(thisRef === this) { "port must belong to its owner, $this" }
+        require(thisRef === this) { "port '${property.name}' must belong to its owner, $this" }
         val port = signalPort<MSG>(property.name, optional, senders)
         ReadOnlyProperty { _: Reactive, _ -> port }
     }
@@ -178,7 +204,7 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
         optional: Port.Optional = Required,
         senders: Port.Senders = Single,
     ) = PropertyDelegateProvider { thisRef: Reactive, property ->
-        require(thisRef === this) { "port must belong to its owner, $this" }
+        require(thisRef === this) { "port '${property.name}' must belong to its owner, '$this'" }
         val port = eventPort<MSG>(property.name, optional, senders)
         ReadOnlyProperty { _: Reactive, _ -> port }
     }
@@ -190,7 +216,7 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
     @Suppress("UNCHECKED_CAST")
     protected fun <MSG : Any> listen(sink: Sink<MSG>, handler: Handler<MSG>) {
         checkInContext("listen")
-        require(sink.owner === this) { "$name can only listen to its own sinks" }
+        require(sink.owner === this) { "process '$name' can only listen to its own sinks" }
         val bit = 1L shl sink.slot
         handlers[sink.slot] = handler as Handler<Any>
         listenMask = listenMask or bit
@@ -200,7 +226,7 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
     @Suppress("UNCHECKED_CAST")
     protected fun <MSG : Any> listen(port: Port<MSG>, handler: Handler<MSG>) {
         checkInContext("listen")
-        require(port.owner === this) { "$name can only listen to its own ports" }
+        require(port.owner === this) { "process '$name' can only listen to its own ports" }
         listen(port.sink, handler)
     }
 
@@ -208,32 +234,31 @@ abstract class Reactive(name: String, scope: Scope) : Process(name, scope) {
     // sources
     //
 
-    protected fun <MSG : Any> signalSource(name: String, initial: MSG) = SignalSource(this, name, initial)
+    protected fun <MSG : Any> signalSource(name: String, initial: MSG) =
+        SignalSource(this, name, initial)
 
     @JvmSynthetic
-    protected fun <MSG : Any> signalSource(initial: MSG) = PropertyDelegateProvider { thisRef: Reactive, property ->
-        require(thisRef === this) { "source must belong to its owner, $this" }
-        val source = signalSource(property.name, initial)
-        ReadOnlyProperty { _: Reactive, _ -> source }
-    }
+    protected fun <MSG : Any> signalSource(initial: MSG) =
+        PropertyDelegateProvider { thisRef: Reactive, property ->
+            require(thisRef === this) { "source '${property.name}' must belong to its owner, '$this'" }
+            val source = signalSource(property.name, initial)
+            ReadOnlyProperty { _: Reactive, _ -> source }
+        }
 
     protected fun <MSG : Any> eventSource(name: String) = EventSource<MSG>(this, name)
 
     @JvmSynthetic
-    protected fun <MSG : Any> eventSource() = PropertyDelegateProvider { thisRef: Reactive, property ->
-        require(thisRef === this) { "source must belong to its owner, $this" }
-        val source = eventSource<MSG>(property.name)
-        ReadOnlyProperty { _: Reactive, _ -> source }
-    }
-
-    //
-    // publishing
-    //
-
-    fun <MSG : Any> publish(source: Source<MSG>, event: MSG) {
-        check(source.owner !== this || !inContext()) {
-            "only process ${source.owner.name} may publish to ${source.name}, during its own turn"
+    protected fun <MSG : Any> eventSource() =
+        PropertyDelegateProvider { thisRef: Reactive, property ->
+            require(thisRef === this) { "source '${property.name}' must belong to its owner, '$this'" }
+            val source = eventSource<MSG>(property.name)
+            ReadOnlyProperty { _: Reactive, _ -> source }
         }
-        source.deliverAll(event)
-    }
+
+    //
+    // clock
+    //
+
+    fun after(waitMillis: Double, f: Runnable) = scope.clock.sendAfter(waitMillis, work, f)
+    fun every(periodMillis: Double, f: Runnable) = scope.clock.sendEvery(periodMillis, work, f)
 }

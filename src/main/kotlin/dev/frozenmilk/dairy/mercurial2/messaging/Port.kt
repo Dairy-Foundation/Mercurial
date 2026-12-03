@@ -40,6 +40,7 @@ sealed class Port<MSG : Any>(
                 subscriptions[0] = subscription
                 size = 1
             }
+
             Senders.Single -> throw IllegalStateException("port $name has a maximum of one sender")
             Senders.Multiple -> {
                 if (size == subscriptions.size)
@@ -59,11 +60,17 @@ sealed class Port<MSG : Any>(
         size = 0
     }
 
+    fun check() = synchronized(lock) {
+        if (optional === Optional.Required && size == 0)
+            throw IllegalStateException("port '$name' must have at least one sender connected")
+    }
+
     enum class Optional {
         /**
          * There is a minimum of one source connected to this at all times.
          */
         Required,
+
         /**
          * There no minimum number of sources connected to this.
          */
@@ -75,6 +82,7 @@ sealed class Port<MSG : Any>(
          * There is a maximum of one source connected to this at all times.
          */
         Single,
+
         /**
          * There no maximum number of sources connected to this.
          */
@@ -88,26 +96,25 @@ class SignalPort<MSG : Any> internal constructor(
     optional: Optional = Optional.Required,
     senders: Senders = Senders.Single,
 ) : Port<MSG>(name, owner, optional, senders) {
-    override val sink: SignalSink<MSG> = HEAD(owner)
+    override val sink = SignalSink<MSG>(owner)
 
     init {
         owner.claimPort(this)
     }
 
-    fun query(): MSG = checkNotNull(sink.query()) {
-        "Failed to query signal port $name. No source has been connected to this port."
-    }
+    fun query() = sink.query()
 }
 
+// TODO: add initial size parameter
 class EventPort<MSG : Any> internal constructor(
     name: String,
     owner: Process,
     optional: Optional = Optional.Required,
     senders: Senders = Senders.Single,
 ) : Port<MSG>(name, owner, optional, senders) {
-    override val sink: EventSink<MSG> = when (senders) {
-        Senders.Single -> SPSC(owner)
-        Senders.Multiple -> MPSC(owner)
+    override val sink: Sink<MSG> = when (senders) {
+        Senders.Single -> SPSCSink(owner)
+        Senders.Multiple -> MPSCSink(owner)
     }
 
     init {

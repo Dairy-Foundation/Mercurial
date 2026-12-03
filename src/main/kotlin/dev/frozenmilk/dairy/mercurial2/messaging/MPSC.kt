@@ -1,15 +1,13 @@
 package dev.frozenmilk.dairy.mercurial2.messaging
 
-import dev.frozenmilk.dairy.mercurial2.processes.Process
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.max
 
 class MPSC<MSG : Any>(
-    owner: Process,
     initialCapacity: Int = 256,
     private val maxCapacity: Int = 1 shl 20
-) : EventSink<MSG>(owner) {
+) {
     init {
         require(initialCapacity > 1 && initialCapacity and (initialCapacity - 1) == 0) {
             "initial capacity must be a power of 2"
@@ -30,7 +28,12 @@ class MPSC<MSG : Any>(
     private object JUMP
 
     @Suppress("ClassName")
-    private object NOT_READY
+    object NOT_READY
+
+    companion object {
+        @JvmField
+        val NOT_READY = MPSC.NOT_READY
+    }
 
     //
     // design notes:
@@ -60,7 +63,7 @@ class MPSC<MSG : Any>(
     /**
      * Sends a message into the channel
      */
-    override fun send(message: MSG) {
+    fun send(message: MSG) {
         while (true) {
             // acquire the current index
             val idx = pIdx.get()
@@ -83,7 +86,6 @@ class MPSC<MSG : Any>(
                     // set the index to an odd number, we are resizing!
                     if (pIdx.compareAndSet(idx, idx + 1)) {
                         resize(ring, seq, idx, message)
-                        if (listening) owner.wake()
                         // must return out of the loop
                         return
                     }
@@ -100,7 +102,6 @@ class MPSC<MSG : Any>(
                     (seq and ring.mask.toLong()).toInt(),
                     message,
                 )
-                if (listening) owner.wake()
                 // must return out of the loop here
                 return
             }
@@ -159,24 +160,36 @@ class MPSC<MSG : Any>(
      *
      * if the channel is empty, returns null
      *
+     * if the channel has a message coming in, returns NOT_READY
+     *
      * @return the next value from the channel
      */
-    @Suppress("UNCHECKED_CAST")
-    override fun poll(): MSG? {
+    fun pollInternal(): Any? {
         val msg = read()
         if (msg === null) return null
-        if (msg === NOT_READY) {
-            // yield and retry
-            owner.wake()
-            return null
-        }
+        if (msg === NOT_READY) return NOT_READY
         val seq = (cSeq and cMask.toLong()).toInt()
         // clear
         cRing.lazySet(seq, null)
         cSeq += 1L
         cIdx.lazySet(cSeq)
-        return msg as MSG
+        return msg
     }
 
-    override fun isEmpty() = read() === null
+    /**
+     * takes a message from the channel
+     *
+     * if the channel is empty, returns null
+     *
+     * @return the next value from the channel
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun poll(): MSG? = when (val msg = pollInternal()) {
+        null -> null
+        NOT_READY -> null
+        else -> msg as MSG
+    }
+
+    fun isEmpty() = read() === null
+    fun isNotEmpty() = read() !== null
 }

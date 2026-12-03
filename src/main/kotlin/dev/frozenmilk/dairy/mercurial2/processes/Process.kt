@@ -1,51 +1,104 @@
 package dev.frozenmilk.dairy.mercurial2.processes
 
+import dev.frozenmilk.dairy.mercurial2.Mercurial
+import dev.frozenmilk.dairy.mercurial2.messaging.AddSub
+import dev.frozenmilk.dairy.mercurial2.messaging.Adopt
+import dev.frozenmilk.dairy.mercurial2.messaging.ControlMessage
+import dev.frozenmilk.dairy.mercurial2.messaging.Down
+import dev.frozenmilk.dairy.mercurial2.messaging.Kill
+import dev.frozenmilk.dairy.mercurial2.messaging.LinkDown
+import dev.frozenmilk.dairy.mercurial2.messaging.MPSCSink
 import dev.frozenmilk.dairy.mercurial2.messaging.Port
+import dev.frozenmilk.dairy.mercurial2.messaging.SignalSource
 import dev.frozenmilk.dairy.mercurial2.messaging.Sink
 import dev.frozenmilk.dairy.mercurial2.messaging.SinkOrPort
+import dev.frozenmilk.dairy.mercurial2.messaging.Source
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.Volatile
 
 sealed class Process(val name: String, val scope: Scope) {
+    sealed class Status
+    data class New(val window: BuildWindow) : Status()
+    object Alive : Status()
+
+    companion object {
+        @JvmField
+        val Alive: Alive = Process.Alive
+    }
+
     //
     // lifecycle
     //
 
-    private val _exitReason = AtomicReference<ExitReason?>(null)
+    private val _status = AtomicReference<Status>(New(BuildWindow.current))
+    val monitors = SignalSource<Down>(this, "monitors")
 
-    val exitReason: ExitReason?
-        get() = _exitReason.get()
+    @get:JvmName("status")
+    val status: Status
+        get() = _status.get()
 
+    @get:JvmName("alive")
     val alive
-        get() = exitReason === null
+        get() = status !is ExitReason
 
-    @Volatile
-    internal var killRequested = false
-        private set
+    @get:JvmName("exited")
+    val exited
+        get() = status is ExitReason
 
     var scopeIndex = scope.register(this)
         internal set
 
+    private var suppressControlApplication = false
+
     open fun kill() {
-        killRequested = true
+        sendControl(Kill)
+    }
+
+    @JvmSynthetic
+    internal fun check() {
+        sinksAndPorts.forEach { port ->
+            if (port !is Port<*>) return@forEach
+            port.check()
+        }
+    }
+
+    @JvmSynthetic
+    internal fun start() {
+        _status.lazySet(Alive)
+        val _ = updateInterest(interest and (1L shl control.slot))
+        // we wake all processes when they are started,
+        // so that they start to do stuff and are warmed up
         wake()
     }
 
     /**
      * Something of interest to this process has arrived
      */
+    @JvmSynthetic
     internal abstract fun wake()
 
-    internal abstract fun inContext(): Boolean
+    fun inContext(): Boolean = Mercurial.currentProcess === this || when (val status = status) {
+        is New -> BuildWindow.current === status.window
+        else -> false
+    }
 
-    internal fun checkInContext(what: String) =
+    fun checkInContext(what: String) =
         check(inContext()) { "only $name may $what, from its own turn or before it starts" }
 
-    internal fun finish(reason: ExitReason) {
-        if(!_exitReason.compareAndSet(null, reason)) return
+    @Suppress("FunctionName")
+    internal fun _exit(reason: ExitReason) {
+        val status = _status.get()
+        if (status is ExitReason) return
+        if (!_status.compareAndSet(status, reason)) return
         val _ = updateInterest(0L)
+        val _ = suppressControlMessages {
+            val _ = monitors.deliverAll(Down(this, reason))
+            sources?.forEach(Source<*>::close)
+            sources?.clear()
+        }
+        sources = null
+        applyControl()
         scope.exited(this)
-        monitors.exited(reason)
     }
 
     //
@@ -60,6 +113,7 @@ sealed class Process(val name: String, val scope: Scope) {
     var interest = 0L
         private set
     private val sinksAndPorts = arrayOfNulls<SinkOrPort<*>>(64)
+    private var sources: ArrayList<Source<*>>? = null
     private var usedSlots = 0L
 
     @JvmSynthetic
@@ -117,6 +171,69 @@ sealed class Process(val name: String, val scope: Scope) {
             bits = bits and (bits - 1)
         }
         return false
+    }
+
+    protected fun <MSG : Any> publish(source: Source<MSG>, event: MSG) {
+        check(source.owner !== this || !inContext()) {
+            "only process ${source.owner.name} may publish to ${source.name}, during its own turn"
+        }
+        if (source.deliverAll(event)) onLastSubscriber(source)
+    }
+
+    protected open fun onFirstSubscriber(source: Source<*>) {}
+    protected open fun onLastSubscriber(source: Source<*>) {}
+
+    // on Process, owner context only
+    protected fun close(source: Source<*>) {
+        checkInContext("close a source")
+        require(source.owner === this) { "only process '${source.owner}' can close source '$name'" }
+        source.close()
+        applyControl()
+        sources?.remove(source)
+    }
+
+    //
+    // control messages inboxes
+    //
+
+    private val control: MPSCSink<ControlMessage> = MPSCSink(this)
+
+    @JvmSynthetic
+    internal fun sendControl(message: ControlMessage) = control.send(message)
+
+    @JvmSynthetic
+    internal inline fun <T> suppressControlMessages(f: () -> T): T =
+        if (suppressControlApplication) f()
+        else try {
+            suppressControlApplication = true
+            f()
+        } finally {
+            suppressControlApplication = false
+        }
+
+    @JvmSynthetic
+    internal fun applyControl() {
+        if (suppressControlApplication || control.isEmpty()) return
+        while (true) {
+            when (val m = control.poll() ?: break) {
+                is LinkDown -> _exit(m.reason)
+                Kill -> _exit(ExitReason.Killed)
+                is Adopt -> {
+                    if (!m.source.open) continue
+                    if (!alive) {
+                        m.source.close()
+                        continue
+                    }
+                    if (sources === null) sources = ArrayList()
+                    sources?.add(m.source)
+                }
+
+                is AddSub<*> -> {
+                    if (!alive) continue
+                    if (m.attach()) onFirstSubscriber(m.subscription.source)
+                }
+            }
+        }
     }
 
     override fun toString() = name

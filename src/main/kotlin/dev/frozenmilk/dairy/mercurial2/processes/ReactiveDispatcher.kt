@@ -4,33 +4,32 @@ import dev.frozenmilk.dairy.mercurial2.processes.ExitReason.*
 import dev.frozenmilk.dairy.mercurial2.processes.Reactive.SchedulingState.*
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 
-
-// TODO: a scheduler should take over a thread?
-class ReactiveDispatcher(workers: Int, processes: Int) {
+class ReactiveDispatcher(val name: String, val workerThreads: Int, val processCapacity: Int) {
     companion object {
         // TODO: tune these numbers
         // 1 ms
         const val SLICE = 1_000_000L
 
-        // TODO: maybe have this adaptive
+        // TODO: maybe have this adapt
         // 20 micro seconds
         const val SPIN = 20_000L
     }
 
-    inner class Worker(i: Int) : Thread("reactive-worker-$i") {
+    inner class Worker(i: Int) : Thread("reactive-worker-$name-$i") {
         private var runNext: Reactive? = null
 
         // TODO: needs to not start at 0
         @JvmSynthetic
         private var sliceEnd = 0L
-        private var inTurn = false
 
-        private val reactive = AtomicReference<Reactive?>(null)
+        private val _reactive = AtomicReference<Reactive?>(null)
 
-        fun inContext(reactive: Reactive) = this.reactive.get() === reactive
+        val reactive
+            get() = _reactive.get()
 
         private fun takeNext(): Reactive? {
             // try to stay on the hot path
@@ -78,7 +77,10 @@ class ReactiveDispatcher(workers: Int, processes: Int) {
         }
 
         internal fun scheduleLocal(r: Reactive) {
-            if (!inTurn) return
+            if (reactive === r) {
+                requeueAtTail(r)
+                return
+            }
             runNext?.let { next ->
                 shared.offer(next)
                 signalWork()
@@ -87,58 +89,57 @@ class ReactiveDispatcher(workers: Int, processes: Int) {
         }
 
         private fun runTurn(r: Reactive) {
+            val before = System.nanoTime()
             if (!r.alive) return
-            val yielded = try {
+            try {
                 r.runUntil(sliceEnd)
             }
             catch (_: ProcessKilled) {
-                r.finish(Killed)
-                r.state.set(EXITED)
+                r._exit(Killed)
                 return
             }
             catch (e: Throwable) {
-                r.finish(Failed(e))
+                r._exit(Failed(e))
                 return
             }
-            reportIfSlow(r)
-            // TODO: what does this mean
-            if (r.killRequested) {
-                r.finish(Killed)
-                return
-            }
-            // if we yielded then we need to check if we are dirty
-            if (yielded) {
-                // if we are not dirty, go to idle
-                // otherwise, go to scheduled
-
-                if ( // try to set to idle from running
-                    !r.state.compareAndSet(RUNNING, IDLE)
-                    // if that fails, we must be dirty, check and reschedule
-                    && r.state.compareAndSet(DIRTY, SCHEDULED)
-                ) requeueAtTail(r)
-            }
-            // if we didn't yield, we always reschedule
-            else {
-                r.state.set(SCHEDULED)
-                requeueAtTail(r)
+            val duration = System.nanoTime() - before
+            if (duration > 5_000_000L) {
+                // TODO:
+                //reportSlow(r, duration)
             }
         }
 
         override fun run() {
-            while (!stopping) {
+            while (alive.get()) {
                 val r = takeNext() ?: continue
-                reactive.lazySet(r)
+                _reactive.lazySet(r)
                 runTurn(r)
             }
         }
     }
 
-    private val shared = ArrayBlockingQueue<Reactive>(processes)
+    private val alive = AtomicBoolean(true)
+
+    private val shared = ArrayBlockingQueue<Reactive>(processCapacity)
     private val spinning = AtomicBoolean()
-    private val parked = ArrayBlockingQueue<Worker>(workers)
+    private val parked = ArrayBlockingQueue<Worker>(workerThreads)
+    private val size = AtomicInteger(0)
+
+    @JvmSynthetic
+    internal fun increment() {
+        if (size.incrementAndGet() > processCapacity) {
+            size.decrementAndGet()
+            throw IllegalStateException("The dispatcher does not have the capacity for the number of processes used by the program. Increase the capacity.")
+        }
+    }
+
+    @JvmSynthetic
+    internal fun decrement() {
+        size.decrementAndGet()
+    }
 
     @Suppress("unused")
-    private val workers = List(workers) { i ->
+    private val workers = List(workerThreads) { i ->
         Worker(i).apply {
             isDaemon = true
             start()
