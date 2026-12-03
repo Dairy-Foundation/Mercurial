@@ -220,7 +220,7 @@ class CoreTest {
     @Test
     fun processesOnlyExistInBuildWindows() {
         try {
-            Counter()
+            val _ = Counter()
             fail("expected construction to fail")
         } catch (e: IllegalStateException) {
             assertTrue(e.message!!, e.message!!.contains("being built"))
@@ -380,7 +380,7 @@ class CoreTest {
         val order: MutableList<Int> = Collections.synchronizedList(ArrayList())
         val child = scope.child("child")
         child.build {
-            Counter()
+            val _ = Counter()
             child.onClose { order += 1 }
             child.onClose { order += 2 }
         }

@@ -45,7 +45,7 @@ abstract class Adapter @JvmOverloads constructor(
     private var wakeMask = 1L shl work.slot
 
     init {
-        updateInterest(wakeMask)
+        val _ = updateInterest(wakeMask)
     }
 
     /**
@@ -90,7 +90,7 @@ abstract class Adapter @JvmOverloads constructor(
         checkInContext("change what wakes it")
         require(sink !== work) { "$name always wakes for its work" }
         wakeMask = wakeMask and (1L shl sink.slot).inv()
-        updateInterest(wakeMask)
+        val _ = updateInterest(wakeMask)
     }
 
     protected fun stopWakingOn(port: Port<*>) = stopWakingOn(port.sink)

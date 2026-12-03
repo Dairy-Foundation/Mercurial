@@ -190,12 +190,14 @@ abstract class Reactive @JvmOverloads constructor(
     /**
      * Runs [action] on this process after [delayMillis].
      */
+    @IgnorableReturnValue
     fun after(delayMillis: Double, action: Runnable): ClockDaemon.Timer =
         scope.clock.sendAfter(delayMillis, work, action)
 
     /**
      * Runs [action] on this process every [periodMillis].
      */
+    @IgnorableReturnValue
     fun every(periodMillis: Double, action: Runnable): ClockDaemon.Timer =
         scope.clock.sendEvery(periodMillis, work, action)
 
@@ -244,7 +246,7 @@ abstract class Reactive @JvmOverloads constructor(
         require(sink !== work) { "$name can't unlisten its work sink" }
         handlers[sink.slot] = null
         handledMask = handledMask and (1L shl sink.slot).inv()
-        updateInterest(handledMask)
+        val _ = updateInterest(handledMask)
     }
 
     protected fun unlisten(port: Port<*>) {

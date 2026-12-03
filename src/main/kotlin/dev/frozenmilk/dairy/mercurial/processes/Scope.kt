@@ -96,6 +96,7 @@ class Scope internal constructor(
      *
      * Works whether or not this scope already has running processes.
      */
+    @IgnorableReturnValue
     fun <T> build(block: Supplier<T>): T {
         val window = BuildWindow(this)
         window.open()
@@ -179,10 +180,13 @@ class Scope internal constructor(
     // connections
     //
 
+    @IgnorableReturnValue
     fun <MSG : Any> connect(source: EventSource<MSG>, port: EventPort<MSG>) = connectAny(source, port)
 
+    @IgnorableReturnValue
     fun <MSG : Any> connect(source: SignalSource<MSG>, port: EventPort<MSG>) = connectAny(source, port)
 
+    @IgnorableReturnValue
     fun <MSG : Any> connect(source: SignalSource<MSG>, port: SignalPort<MSG>) = connectAny(source, port)
 
     /**
@@ -214,6 +218,7 @@ class Scope internal constructor(
      * in reverse order of registration.
      * If this is called while this scope is being built and the build fails, it runs then.
      */
+    @IgnorableReturnValue
     fun onClose(release: Runnable): Registration {
         val registration = Registration(this, release)
         val closed = synchronized(lock) {
@@ -251,7 +256,9 @@ class Scope internal constructor(
     @JvmOverloads
     fun close(timeoutMillis: Long = 1000L): List<Process> {
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
-        for (child in beginClose()) child.close(remainingMillis(deadline))
+        for (child in beginClose()) {
+            val _ = child.close(remainingMillis(deadline))
+        }
         synchronized(lock) {
             while (processes.isNotEmpty() && _state !== State.Closed) {
                 val remaining = remainingMillis(deadline)

@@ -35,11 +35,13 @@ sealed class Port<MSG : Any>(
         get() = synchronized(this) { subscriptions.size }
 
     @JvmSynthetic
-    internal fun add(subscription: Subscription<MSG>) = synchronized(this) {
-        check(senders !== Senders.Single || subscriptions.isEmpty()) {
-            "port '$this' accepts a single sender, and already has one (or is still disconnecting it)"
+    internal fun add(subscription: Subscription<MSG>) {
+        synchronized(this) {
+            check(senders !== Senders.Single || subscriptions.isEmpty()) {
+                "port '$this' accepts a single sender, and already has one (or is still disconnecting it)"
+            }
+            subscriptions.add(subscription)
         }
-        subscriptions.add(subscription)
     }
 
     /**
