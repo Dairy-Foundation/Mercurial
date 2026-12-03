@@ -1,111 +1,125 @@
 package dev.frozenmilk.dairy.mercurial2.messaging
 
 import dev.frozenmilk.dairy.mercurial2.processes.Process
-import java.util.Arrays
 
+/**
+ * A process's public input: a connect-only view of a sink it owns.
+ *
+ * The only thing other code can do with a port is connect a source to it
+ * (see [dev.frozenmilk.dairy.mercurial2.processes.Scope.connect]),
+ * so nobody can send to the sink behind it by hand.
+ *
+ * The port keeps the subscriptions that target it, behind its own lock,
+ * which is only taken by connecting, disconnecting, start checks and exits,
+ * never by sending or receiving.
+ */
 sealed class Port<MSG : Any>(
     val name: String,
     val owner: Process,
     val optional: Optional,
     val senders: Senders,
-) : SinkOrPort<MSG> {
-    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-    protected val lock = Object()
+) {
+    @get:JvmSynthetic
     internal abstract val sink: Sink<MSG>
-    private var subscriptions = arrayOfNulls<Subscription<MSG>>(
+
+    // guarded by this
+    private val subscriptions = ArrayList<Subscription<MSG>>(
         if (senders === Senders.Single) 1
         else 4
     )
-    private var size = 0
 
-    private fun cleanSubscriptions() {
-        var i = 0
-        while (i < size) {
-            val s = subscriptions[i]!!
-            if (!s.active) {
-                // swap-back pop
-                subscriptions[i] = subscriptions[--size]
-                subscriptions[size] = null
-                continue
-            }
-            i++
+    /**
+     * The number of sources currently connected.
+     */
+    val senderCount: Int
+        get() = synchronized(this) { subscriptions.size }
+
+    @JvmSynthetic
+    internal fun add(subscription: Subscription<MSG>) = synchronized(this) {
+        check(senders !== Senders.Single || subscriptions.isEmpty()) {
+            "port '$this' accepts a single sender, and already has one (or is still disconnecting it)"
         }
+        subscriptions.add(subscription)
+    }
+
+    /**
+     * Idempotent.
+     */
+    @JvmSynthetic
+    internal fun remove(subscription: Subscription<*>) {
+        synchronized(this) { subscriptions.remove(subscription) }
+    }
+
+    /**
+     * Owner context, as the owner exits: every source still sending here is told to stop.
+     */
+    @JvmSynthetic
+    internal fun ownerExited() {
+        val connected = synchronized(this) {
+            val copy = subscriptions.toTypedArray()
+            subscriptions.clear()
+            copy
+        }
+        for (subscription in connected) subscription.source.owner.sendControl(RemoveSub(subscription))
     }
 
     @JvmSynthetic
-    internal fun subscribe(subscription: Subscription<MSG>) = synchronized(lock) {
-        cleanSubscriptions()
-        when (senders) {
-            Senders.Single if subscriptions[0] === null -> {
-                subscriptions[0] = subscription
-                size = 1
-            }
-
-            Senders.Single -> throw IllegalStateException("port $name has a maximum of one sender")
-            Senders.Multiple -> {
-                if (size == subscriptions.size)
-                    subscriptions = subscriptions.copyOf(size * 2)
-                subscriptions[size++] = subscription
-            }
+    internal fun check() = synchronized(this) {
+        check(optional !== Optional.Required || subscriptions.isNotEmpty()) {
+            "port '$this' is required, but nothing is connected to it"
         }
     }
 
-    fun deactivateAll() = synchronized(lock) {
-        var i = 0
-        while (i < size) {
-            subscriptions[i]?.deactivate()
-            i++
-        }
-        Arrays.setAll(subscriptions, null)
-        size = 0
-    }
-
-    fun check() = synchronized(lock) {
-        if (optional === Optional.Required && size == 0)
-            throw IllegalStateException("port '$name' must have at least one sender connected")
-    }
+    override fun toString() = "${owner.name}.$name"
 
     enum class Optional {
         /**
-         * There is a minimum of one source connected to this at all times.
+         * At least one source must be connected before the process starts.
          */
         Required,
 
         /**
-         * There no minimum number of sources connected to this.
+         * There is no minimum number of connected sources.
          */
         Optional,
     }
 
     enum class Senders {
         /**
-         * There is a maximum of one source connected to this at all times.
+         * At most one source may be connected at a time.
          */
         Single,
 
         /**
-         * There no maximum number of sources connected to this.
+         * Any number of sources may be connected.
          */
         Multiple,
     }
 }
 
+/**
+ * A port that keeps only the latest message.
+ */
 class SignalPort<MSG : Any> internal constructor(
     name: String,
     owner: Process,
     optional: Optional = Optional.Required,
     senders: Senders = Senders.Single,
 ) : Port<MSG>(name, owner, optional, senders) {
-    override val sink = SignalSink<MSG>(owner)
+    override val sink = SignalSink<MSG>(owner).also { it.port = this }
 
-    init {
-        owner.claimPort(this)
+    /**
+     * Owner only. The latest message, whether or not it has been received.
+     */
+    fun query(): MSG? {
+        owner.checkInContext("query port '$name'")
+        return sink.query()
     }
-
-    fun query() = sink.query()
 }
 
-// TODO: add initial size parameter
+/**
+ * A port that keeps every message, in order.
+ */
 class EventPort<MSG : Any> internal constructor(
     name: String,
     owner: Process,
@@ -113,11 +127,7 @@ class EventPort<MSG : Any> internal constructor(
     senders: Senders = Senders.Single,
 ) : Port<MSG>(name, owner, optional, senders) {
     override val sink: Sink<MSG> = when (senders) {
-        Senders.Single -> SPSCSink(owner)
-        Senders.Multiple -> MPSCSink(owner)
-    }
-
-    init {
-        owner.claimPort(this)
-    }
+        Senders.Single -> SPSCSink<MSG>(owner)
+        Senders.Multiple -> MPSCSink<MSG>(owner)
+    }.also { it.port = this }
 }

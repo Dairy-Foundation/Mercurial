@@ -1,135 +1,154 @@
 package dev.frozenmilk.dairy.mercurial2.processes
 
-import dev.frozenmilk.dairy.mercurial2.processes.ExitReason.*
-import dev.frozenmilk.dairy.mercurial2.processes.Reactive.SchedulingState.*
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 
-class ReactiveDispatcher(val name: String, val workerThreads: Int, val processCapacity: Int) {
+/**
+ * Runs [Reactive] turns on a small pool of worker threads.
+ *
+ * A reactive is in the run queue at most once (only the idle to scheduled transition enqueues it),
+ * so the queue never holds more entries than there are reactives:
+ * [capacity] is checked when a reactive is created, and dispatching never fails or blocks.
+ */
+class ReactiveDispatcher @JvmOverloads constructor(
+    val name: String,
+    val workerThreads: Int = 2,
+    val capacity: Int = 1024,
+) {
     companion object {
-        // TODO: tune these numbers
-        // 1 ms
+        /**
+         * The timeslice a turn (and the run-next chain it starts) may use: 1 ms.
+         */
         const val SLICE = 1_000_000L
 
-        // TODO: maybe have this adapt
-        // 20 micro seconds
+        /**
+         * How long one idle worker spins before parking: 20 µs.
+         */
         const val SPIN = 20_000L
     }
 
-    inner class Worker(i: Int) : Thread("reactive-worker-$name-$i") {
-        private var runNext: Reactive? = null
-
-        // TODO: needs to not start at 0
+    inner class Worker internal constructor(i: Int) : Thread("$name-worker-$i"), ProcessThread {
         @JvmSynthetic
+        internal val pool = this@ReactiveDispatcher
+
+        @Volatile
+        private var current: Reactive? = null
+
+        override val currentProcess: Process?
+            get() = current
+
+        /**
+         * Incremented at every turn start. Read by samplers to tell one long turn from several short ones.
+         */
+        @Volatile
+        var turnSeq = 0L
+            private set
+
+        /**
+         * When the current turn started, or 0 between turns.
+         */
+        @Volatile
+        var turnStartedAt = 0L
+            private set
+
+        // worker-confined
+        private var runNext: Reactive? = null
         private var sliceEnd = 0L
 
-        private val _reactive = AtomicReference<Reactive?>(null)
-
-        val reactive
-            get() = _reactive.get()
-
         private fun takeNext(): Reactive? {
-            // try to stay on the hot path
+            // stay on the hot path while the slice lasts
             runNext?.let { next ->
                 runNext = null
-                // if we still have time, stay hot
                 if (System.nanoTime() < sliceEnd) return next
-                // or we are out of time, we will play fair
-                shared.offer(next)
+                // out of time: play fair
+                requeueAtTail(next)
             }
 
-            // otherwise, nothing on the hot path, check the shared queue
-            shared.poll()?.let { next ->
-                sliceEnd = System.nanoTime() + SLICE
-                return next
-            }
+            shared.poll()?.let { return fresh(it) }
 
-            // TODO: consider only spinning if just finished doing work
+            // at most one spinner
             if (spinning.compareAndSet(false, true)) {
                 val until = System.nanoTime() + SPIN
-
                 while (System.nanoTime() < until) {
-                    shared.poll()?.let { next ->
-                        spinning.lazySet(false)
-                        sliceEnd = System.nanoTime() + SLICE
-                        return next
+                    val next = shared.poll()
+                    if (next !== null) {
+                        spinning.set(false)
+                        // there may be more: let another worker look
+                        signalWork()
+                        return fresh(next)
                     }
                 }
-
-                spinning.lazySet(false)
+                spinning.set(false)
             }
 
-            parked.add(this)
-            // one last attempt
+            // register as parked before the final check, so a dispatch either sees us or we see it
+            parked.offer(this)
             shared.poll()?.let { next ->
                 parked.remove(this)
-                sliceEnd = System.nanoTime() + SLICE
-                return next
+                return fresh(next)
             }
-            // go to sleep
+            if (!alive.get()) return null
             LockSupport.park(this)
-            // we will resume here when unparked
             parked.remove(this)
             return null
         }
 
+        private fun fresh(next: Reactive): Reactive {
+            sliceEnd = System.nanoTime() + SLICE
+            return next
+        }
+
+        @JvmSynthetic
         internal fun scheduleLocal(r: Reactive) {
-            if (reactive === r) {
-                requeueAtTail(r)
-                return
-            }
-            runNext?.let { next ->
-                shared.offer(next)
-                signalWork()
-            }
+            runNext?.let(::requeueAtTail)
             runNext = r
         }
 
         private fun runTurn(r: Reactive) {
-            val before = System.nanoTime()
-            if (!r.alive) return
+            current = r
+            turnSeq++
+            turnStartedAt = System.nanoTime()
+            var requeue = false
             try {
-                r.runUntil(sliceEnd)
+                requeue = r.runTurn(sliceEnd)
+            } catch (_: ProcessKilled) {
+                r.exitInternal(ExitReason.Killed)
+            } catch (t: Throwable) {
+                r.exitInternal(ExitReason.Failed(t))
+            } finally {
+                turnStartedAt = 0L
+                current = null
             }
-            catch (_: ProcessKilled) {
-                r._exit(Killed)
-                return
-            }
-            catch (e: Throwable) {
-                r._exit(Failed(e))
-                return
-            }
-            val duration = System.nanoTime() - before
-            if (duration > 5_000_000L) {
-                // TODO:
-                //reportSlow(r, duration)
-            }
+            if (requeue) requeueAtTail(r)
         }
 
         override fun run() {
             while (alive.get()) {
                 val r = takeNext() ?: continue
-                _reactive.lazySet(r)
                 runTurn(r)
             }
         }
     }
 
     private val alive = AtomicBoolean(true)
-
-    private val shared = ArrayBlockingQueue<Reactive>(processCapacity)
+    private val shared = ArrayBlockingQueue<Reactive>(capacity)
     private val spinning = AtomicBoolean()
     private val parked = ArrayBlockingQueue<Worker>(workerThreads)
     private val size = AtomicInteger(0)
 
+    /**
+     * The number of live reactives using this dispatcher.
+     */
+    val reactives: Int
+        get() = size.get()
+
     @JvmSynthetic
     internal fun increment() {
-        if (size.incrementAndGet() > processCapacity) {
+        if (size.incrementAndGet() > capacity) {
             size.decrementAndGet()
-            throw IllegalStateException("The dispatcher does not have the capacity for the number of processes used by the program. Increase the capacity.")
+            throw IllegalStateException("dispatcher '$name' is full ($capacity reactives): raise its capacity")
         }
     }
 
@@ -138,7 +157,6 @@ class ReactiveDispatcher(val name: String, val workerThreads: Int, val processCa
         size.decrementAndGet()
     }
 
-    @Suppress("unused")
     private val workers = List(workerThreads) { i ->
         Worker(i).apply {
             isDaemon = true
@@ -146,19 +164,28 @@ class ReactiveDispatcher(val name: String, val workerThreads: Int, val processCa
         }
     }
 
+    @JvmSynthetic
     internal fun dispatch(r: Reactive) {
         val w = Thread.currentThread() as? Worker
-        if (w != null) w.scheduleLocal(r)
+        if (w !== null && w.pool === this) w.scheduleLocal(r)
         else requeueAtTail(r)
     }
 
     private fun requeueAtTail(r: Reactive) {
-        shared.offer(r)
+        check(shared.offer(r)) { "run queue overflow: a reactive was queued twice" }
         signalWork()
     }
 
     private fun signalWork() {
         if (spinning.get()) return
         parked.poll()?.let(LockSupport::unpark)
+    }
+
+    /**
+     * Stops the workers after their current turns. Reactives still queued don't run.
+     */
+    fun shutdown() {
+        alive.set(false)
+        workers.forEach(LockSupport::unpark)
     }
 }

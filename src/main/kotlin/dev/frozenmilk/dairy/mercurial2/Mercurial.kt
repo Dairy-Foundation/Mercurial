@@ -1,16 +1,14 @@
 package dev.frozenmilk.dairy.mercurial2
 
 import dev.frozenmilk.dairy.mercurial2.processes.Process
-import dev.frozenmilk.dairy.mercurial2.messaging.MPSC
-import dev.frozenmilk.dairy.mercurial2.processes.ReactiveDispatcher
+import dev.frozenmilk.dairy.mercurial2.processes.ProcessThread
 
 object Mercurial {
+    /**
+     * The process whose code is running on the calling thread, or null.
+     */
     @get:JvmName("currentProcess")
     @JvmStatic
     val currentProcess: Process?
-        get() = run {
-            val worker = Thread.currentThread() as? ReactiveDispatcher.Worker
-            if (worker !== null) worker.reactive
-            else TODO()
-        }
+        get() = ProcessThread.current()
 }

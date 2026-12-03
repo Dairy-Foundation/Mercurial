@@ -4,182 +4,188 @@ import dev.frozenmilk.dairy.mercurial2.messaging.MPSC
 import dev.frozenmilk.dairy.mercurial2.messaging.SignalSource
 import dev.frozenmilk.dairy.mercurial2.messaging.Sink
 import dev.frozenmilk.dairy.mercurial2.messaging.Source
-import dev.frozenmilk.dairy.mercurial2.processes.ClockDaemon.Entry.Companion.deadline
-import dev.frozenmilk.dairy.mercurial2.processes.ClockDaemon.Entry.Companion.fire
 import java.util.PriorityQueue
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.concurrent.Volatile
 
-class ClockDaemon(scope: Scope, val time: TimeSource) : Adapter(
-    "clock", scope,
-    Host(
-        "clock-host",
-        Thread.MAX_PRIORITY,
-        time
-    ),
-) {
+/**
+ * Fires timers and rate ticks, on its own high-priority host.
+ *
+ * All times come from [time], so simulation can drive it.
+ *
+ * - [sendAfter] and [sendEvery] are timers: fixed-rate, missed periods skipped rather than replayed,
+ *   and dropped lazily, when next due, once cancelled or once their destination's owner has exited.
+ * - [rate] returns one shared source per period, callable from anywhere.
+ *   A rate is only on the timer heap while it has subscribers,
+ *   and ticks on multiples of its period counted from the clock's epoch,
+ *   so its phase is stable across dormancy and related rates coincide.
+ */
+class ClockDaemon internal constructor(
+    host: Host,
+    val time: TimeSource,
+    scope: Scope,
+) : Adapter("clock", host, scope) {
+    /**
+     * @param index global tick index: (scheduled - epoch) / period
+     * @param scheduled when this tick was due
+     * @param now when it actually fired
+     * @param missed ticks skipped since the previous one
+     */
+    data class Tick(val index: Long, val scheduled: Long, val now: Long, val missed: Long)
 
-    data class Tick(val index: Long, val sample: Long, val now: Long, val missed: Long)
-
-    companion object {
-        private fun alignedNext(epoch: Long, now: Long, period: Long): Long {
-            val elapsed = now - epoch
-            val index = elapsed / period + 1
-            return epoch + index * period
-        }
-    }
-
-    internal sealed interface Entry {
-        val cancelled: Boolean
-        fun cancel()
-
-        companion object {
-            internal val Entry.deadline: Long
-                get() = when (this) {
-                    is Rate -> this.deadline
-                    is SendAfter<*> -> this.deadline
-                    is SendEvery<*> -> this.deadline
-                }
-
-            internal fun Entry.fire(clock: ClockDaemon, now: Long) {
-                when (this) {
-                    is Rate -> {
-                        val index = (now - clock.epoch) / period
-                        val missed = (index - lastIndex - 1).coerceAtLeast(0)
-                        val tick = Tick(index, deadline, now, missed)
-                        clock.publish(this, tick)
-                        deadline = alignedNext(clock.epoch, now, period)
-                    }
-
-                    is SendAfter<*> -> {
-                        destination.send(message)
-                    }
-
-                    is SendEvery<*> -> {
-                        destination.send(message)
-                        deadline = alignedNext(clock.epoch, now, period)
-                    }
-                }
-            }
-        }
-    }
-
-    // send a message after an amount of time
-    class SendAfter<MSG : Any>(
-        val deadline: Long,
-        internal val destination: Sink<MSG>,
-        val message: MSG,
-    ) : Entry {
+    /**
+     * A one-shot or periodic send. [cancel] is safe from any thread.
+     */
+    class Timer internal constructor(
+        @get:JvmSynthetic
+        internal var deadline: Long,
+        private val period: Long,
+        private val destination: Sink<*>,
+        private val message: Any,
+    ) {
         @Volatile
-        override var cancelled = false
+        var cancelled = false
             private set
 
-        override fun cancel() {
+        fun cancel() {
             cancelled = true
+        }
+
+        /**
+         * @return true to stay scheduled
+         */
+        @JvmSynthetic
+        internal fun fire(now: Long): Boolean {
+            if (cancelled || destination.owner.exited) return false
+            @Suppress("UNCHECKED_CAST")
+            (destination as Sink<Any>).send(message)
+            if (period == 0L) return false
+            // fixed rate, skipping missed periods
+            deadline += ((now - deadline) / period + 1) * period
+            return true
         }
     }
 
-    // send a message on a periodic frequency
-    class SendEvery<MSG : Any>(
-        val period: Long,
-        internal val destination: Sink<MSG>,
-        val message: MSG,
-    ) : Entry {
-        @JvmSynthetic
-        internal var deadline = System.nanoTime() + period
-
-        @Volatile
-        override var cancelled = false
-            private set
-
-        override fun cancel() {
-            cancelled = true
-        }
+    internal class Rate(clock: ClockDaemon, val period: Long) : SignalSource<Tick>(clock, "rate(${period}ns)") {
+        // clock thread only
+        var deadline = 0L
+        var lastIndex = 0L
+        var armed = false
+        var queued = false
     }
 
-    // a periodic source
-    class Rate(
-        owner: Process,
-        val period: Long,
-    ) : SignalSource<Tick>(owner, "${period}ms-rate"), Entry {
-        @JvmSynthetic
-        internal var lastIndex = 0;
-
-        @JvmSynthetic
-        internal var deadline = System.nanoTime() + period
-
-        @Volatile
-        override var cancelled = false
-            private set
-
-        override fun cancel() {
-            cancelled = true
-        }
-    }
-
-    private val requests = MPSC<Entry>()
-    private val rates = ConcurrentHashMap<Long, Rate>()
     private val epoch = time.nanos()
+    private val requests = MPSC<Timer>()
+    private val rates = ConcurrentHashMap<Long, Rate>()
 
+    // clock thread only
+    private val heap = PriorityQueue<Any>(16) { a, b -> deadlineOf(a).compareTo(deadlineOf(b)) }
+
+    /**
+     * The deadline the clock will next wake for, so a new earlier timer can wake it.
+     */
     @Volatile
     private var sleepingUntil = Long.MIN_VALUE
 
-    private fun schedule(entry: Entry) {
-        requests.send(entry)
-        if (entry.deadline < sleepingUntil) wake()
+    private fun deadlineOf(entry: Any): Long = when (entry) {
+        is Timer -> entry.deadline
+        is Rate -> entry.deadline
+        else -> throw IllegalStateException("unknown clock entry $entry")
     }
 
-    fun <MSG : Any> sendAfter(waitMillis: Double, sink: Sink<MSG>, message: MSG): SendAfter<MSG> {
-        val entry = SendAfter(System.nanoTime() + (waitMillis * 1000).toLong(), sink, message)
-        schedule(entry)
-        return entry
+    private fun toNanos(millis: Double) = Math.round(millis * 1_000_000.0)
+
+    /**
+     * Any thread. The request is queued before reading [sleepingUntil];
+     * the clock writes [sleepingUntil] before checking the queue. One side always sees the other.
+     */
+    private fun schedule(timer: Timer): Timer {
+        requests.send(timer)
+        if (timer.deadline < sleepingUntil) wake()
+        return timer
     }
 
-    fun <MSG : Any> sendEvery(periodMillis: Double, sink: Sink<MSG>, message: MSG): SendEvery<MSG> {
-        val entry = SendEvery((periodMillis * 1000).toLong(), sink, message)
-        schedule(entry)
-        return entry
+    /**
+     * Sends [message] to [sink] once, after [waitMillis].
+     */
+    fun <MSG : Any> sendAfter(waitMillis: Double, sink: Sink<MSG>, message: MSG): Timer =
+        schedule(Timer(time.nanos() + toNanos(waitMillis), 0L, sink, message))
+
+    /**
+     * Sends [message] to [sink] every [periodMillis], starting one period from now.
+     */
+    fun <MSG : Any> sendEvery(periodMillis: Double, sink: Sink<MSG>, message: MSG): Timer {
+        val period = toNanos(periodMillis)
+        require(period > 0L) { "a timer's period must be positive" }
+        return schedule(Timer(time.nanos() + period, period, sink, message))
     }
 
-    fun rate(periodMillis: Double): SignalSource<Tick> = run {
-        val periodNanos = (periodMillis * 1000).toLong()
-        val rate = rates.computeIfAbsent(periodNanos) { period ->
-            Rate(
-                this,
-                period,
-            )
+    /**
+     * The shared tick source for [periodMillis], rounded to whole microseconds.
+     * Callable from any thread or context; never blocks.
+     */
+    fun rate(periodMillis: Double): SignalSource<Tick> {
+        val period = Math.round(periodMillis * 1_000.0) * 1_000L
+        require(period > 0L) { "a rate's period must be at least one microsecond" }
+        return rates.computeIfAbsent(period) { Rate(this, it) }
+    }
+
+    override fun onFirstSubscriber(source: Source<*>) {
+        if (source !is Rate || source.armed) return
+        source.armed = true
+        val index = (time.nanos() - epoch) / source.period + 1
+        source.deadline = epoch + index * source.period
+        source.lastIndex = index - 1
+        if (!source.queued) {
+            source.queued = true
+            heap.add(source)
         }
-        schedule(rate)
-        rate
     }
 
     override fun onLastSubscriber(source: Source<*>) {
-        if (source is Rate) rates.remove(source.period)
+        if (source !is Rate || !source.armed) return
+        source.armed = false
+        if (source.queued) {
+            source.queued = false
+            heap.remove(source)
+        }
     }
 
-    private val heap = PriorityQueue<Entry>(compareBy { it.deadline })
+    private fun fire(rate: Rate, now: Long) {
+        val index = (now - epoch) / rate.period
+        val missed = (index - rate.lastIndex - 1).coerceAtLeast(0L)
+        rate.lastIndex = index
+        rate.deadline = epoch + (index + 1) * rate.period
+        // publishing applies control work first, which may disarm or rearm this rate
+        publish(rate, Tick(index, epoch + index * rate.period, now, missed))
+    }
 
     override fun step(now: Long): Long {
         while (true) heap.add(requests.poll() ?: break)
-        val now = time.nanos()
+        val t = time.nanos()
         while (true) {
             val top = heap.peek() ?: break
-            if (top.cancelled) {
-                heap.poll(); continue
-            }
-            if (top.deadline > now) break
+            if (deadlineOf(top) > t) break
             heap.poll()
-            top.fire(this, now)
-            if (top.deadline > now && !top.cancelled) heap.add(top)
+            when (top) {
+                is Timer -> if (top.fire(t)) heap.add(top)
+                is Rate -> {
+                    top.queued = false
+                    if (top.armed) fire(top, t)
+                    if (top.armed && !top.queued) {
+                        top.queued = true
+                        heap.add(top)
+                    }
+                }
+            }
         }
-        val next = heap.peek()?.deadline ?: Long.MAX_VALUE
+        val next = heap.peek()?.let(::deadlineOf) ?: IDLE
         sleepingUntil = next
-        return if (requests.isEmpty()) next - time.nanos()
-        else now
+        // a request that arrived after the drain above might be earlier than next
+        return if (requests.isEmpty()) next else t
     }
 
-    override fun teardown() {
+    override fun onExit(reason: ExitReason) {
+        super.onExit(reason)
         heap.clear()
     }
 }
-

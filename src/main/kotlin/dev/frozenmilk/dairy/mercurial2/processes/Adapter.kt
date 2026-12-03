@@ -1,33 +1,142 @@
 package dev.frozenmilk.dairy.mercurial2.processes
 
-import java.util.concurrent.locks.LockSupport
-import kotlin.concurrent.Volatile
+import dev.frozenmilk.dairy.mercurial2.messaging.MPSCSink
+import dev.frozenmilk.dairy.mercurial2.messaging.Port
+import dev.frozenmilk.dairy.mercurial2.messaging.Sink
 
+/**
+ * The edge between the process model and something the runtime doesn't control:
+ * SDK hardware calls, a socket, a device, the passage of time.
+ *
+ * An adapter doesn't own a loop: its [host] calls [setup] once, then [step] whenever it is due
+ * (by the deadline [step] returned) or woken, and [teardown] as it exits.
+ * Every call happens on the host's thread, so the external resource needs no locking of its own.
+ *
+ * Before each step the host applies control work and runs commands sent with [sendWork].
+ * Messages on other sinks don't wake an adapter unless it asks with [wakeOn],
+ * so a paced adapter isn't stepped early by its inputs.
+ */
 abstract class Adapter @JvmOverloads constructor(
     name: String,
-    scope: Scope = BuildWindow.current.scope,
     val host: Host,
+    scope: Scope = BuildWindow.current().scope,
 ) : Process(name, scope) {
+    companion object {
+        /**
+         * Returned from [step] to wait for a wake, with no deadline.
+         */
+        const val IDLE = Long.MAX_VALUE
+    }
+
     @JvmSynthetic
     internal var hostIndex = -1
 
     @Volatile
-    var pending = false
-        @JvmSynthetic
-        internal set
+    @JvmSynthetic
+    internal var pending = false
 
-    open fun setup() {}
+    @Volatile
+    @JvmSynthetic
+    internal var killing = false
+
+    private var setUp = false
+
+    private val work: MPSCSink<Runnable> = eventSink()
+    private var wakeMask = 1L shl work.slot
+
+    init {
+        updateInterest(wakeMask)
+    }
 
     /**
-     * @return the next deadline, with Long.MAX_VALUE to wait for a call to wake(). Returning now runs again asap.
+     * Called once on the host's thread, before the first step.
      */
-    abstract fun step(now: Long): Long
+    protected open fun setup() {}
 
-    open fun teardown() {}
+    /**
+     * Called on the host's thread when due or woken.
+     *
+     * @return the next deadline (in the host's time source's nanoseconds): [now] to run again as soon
+     * as possible, a later time, or [IDLE] to wait for a wake
+     */
+    protected abstract fun step(now: Long): Long
 
-    override fun wake() {
+    /**
+     * Called once on the host's thread as this exits, for any reason, if [setup] was called.
+     * Release external resources here.
+     */
+    protected open fun teardown() {}
+
+    /**
+     * Runs [action] on the host's thread before this adapter's next step. Safe from any thread.
+     */
+    fun sendWork(action: Runnable) {
+        work.send(action)
+    }
+
+    /**
+     * Owner context only. Messages on [sink] wake this adapter, so it steps before its deadline.
+     */
+    protected fun wakeOn(sink: Sink<*>) {
+        checkInContext("change what wakes it")
+        require(sink.owner === this) { "$name can only wake on its own sinks" }
+        wakeMask = wakeMask or (1L shl sink.slot)
+        if (updateInterest(wakeMask)) wake()
+    }
+
+    protected fun wakeOn(port: Port<*>) = wakeOn(port.sink)
+
+    protected fun stopWakingOn(sink: Sink<*>) {
+        checkInContext("change what wakes it")
+        require(sink !== work) { "$name always wakes for its work" }
+        wakeMask = wakeMask and (1L shl sink.slot).inv()
+        updateInterest(wakeMask)
+    }
+
+    protected fun stopWakingOn(port: Port<*>) = stopWakingOn(port.sink)
+
+    final override fun wake() {
+        if (status !== Alive) return
         pending = true
-        host.dirty = true
-        if (host.parked) LockSupport.unpark(host.thread)
+        host.signal()
+    }
+
+    final override fun onStart() = host.join(this)
+
+    /**
+     * Also interrupts this adapter's current step if it is blocked, which ends only this adapter.
+     */
+    override fun kill() {
+        killing = true
+        super.kill()
+        host.interrupt(this)
+    }
+
+    override fun onExit(reason: ExitReason) {
+        if (setUp) {
+            setUp = false
+            teardown()
+        }
+    }
+
+    @JvmSynthetic
+    internal fun runSetup() {
+        applyControlInternal()
+        if (exited) return
+        // set first, so a setup that throws partway is still torn down
+        setUp = true
+        setup()
+    }
+
+    @JvmSynthetic
+    internal fun runStep(now: Long): Long {
+        applyControlInternal()
+        if (exited) return IDLE
+        while (true) {
+            val action = work.poll() ?: break
+            action.run()
+            if (exited) return IDLE
+        }
+        return step(now)
     }
 }
