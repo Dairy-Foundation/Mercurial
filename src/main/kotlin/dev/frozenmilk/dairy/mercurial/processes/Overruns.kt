@@ -13,7 +13,9 @@ internal class SlowTurns {
     private var count = 0
     private var worst = 0L
     private var windowStart = 0L
-    private var lastSevere = Long.MIN_VALUE
+    // when the last severe turn was reported, if one has been
+    private var lastSevere = 0L
+    private var severeReported = false
 
     /**
      * @return a report to make now, or null
@@ -28,7 +30,9 @@ internal class SlowTurns {
                 "$what ran ${ms(duration)} in one turn, overlapping a system pause (GC or the OS), so it may not be at fault"
             } else summary(what, now, timing)
         }
-        if (duration >= timing.severeTurnNanos && now - lastSevere >= timing.severeGapNanos) {
+        // (now - Long.MIN_VALUE would overflow, so the first severe turn is tracked separately)
+        if (duration >= timing.severeTurnNanos && (!severeReported || now - lastSevere >= timing.severeGapNanos)) {
+            severeReported = true
             lastSevere = now
             return "severe: $what ran ${ms(duration)} in one turn, holding up everything queued on its worker"
         }

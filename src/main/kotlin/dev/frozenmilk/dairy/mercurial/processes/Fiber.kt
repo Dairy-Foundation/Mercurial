@@ -174,7 +174,17 @@ abstract class Fiber<R> @JvmOverloads constructor(
         }
     }
 
-    private fun deadlineAfter(millis: Double) = time.nanos() + Math.round(millis * 1_000_000.0)
+    /**
+     * [millis] from now, saturating: a timeout too long to represent (`Double.MAX_VALUE`,
+     * infinity) waits forever instead of overflowing into the past.
+     */
+    private fun deadlineAfter(millis: Double): Long {
+        val now = time.nanos()
+        val nanos = millis * 1_000_000.0
+        if (nanos.isNaN() || nanos <= 0.0) return now
+        if (nanos >= (Long.MAX_VALUE - now).toDouble()) return Long.MAX_VALUE
+        return now + Math.round(nanos)
+    }
 
     private fun requireOwn(sink: Sink<*>) =
         require(sink.owner === this) { "$name can only receive from its own sinks" }

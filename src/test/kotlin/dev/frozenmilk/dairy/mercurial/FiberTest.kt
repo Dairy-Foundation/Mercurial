@@ -2,6 +2,7 @@ package dev.frozenmilk.dairy.mercurial
 
 import dev.frozenmilk.dairy.mercurial.messaging.Down
 import dev.frozenmilk.dairy.mercurial.messaging.Port
+import dev.frozenmilk.dairy.mercurial.messaging.Promise
 import dev.frozenmilk.dairy.mercurial.messaging.PromiseFailed
 import dev.frozenmilk.dairy.mercurial.processes.ExitReason
 import dev.frozenmilk.dairy.mercurial.processes.Fiber
@@ -282,6 +283,27 @@ class FiberTest {
         val oracle = scope.build { Oracle() }
         oracle.stall(15)
         eventually(what = "a slow-turn report") { reports.any { it.contains("oracle ran") } }
+    }
+
+    @Test
+    fun severeTurnsAreReported() {
+        val oracle = scope.build { Oracle() }
+        oracle.stall(25)
+        eventually(what = "a severe-turn report") { reports.any { it.startsWith("severe: oracle") } }
+    }
+
+    @Test
+    fun hugeTimeoutsWaitInsteadOfOverflowing() {
+        val sleeper = scope.spawnFiber<Boolean>("sleeper") { fiber ->
+            fiber.sleep(Double.MAX_VALUE)
+            true
+        }
+        val waiter = scope.spawnFiber<Boolean>("waiter") { fiber ->
+            fiber.await(Promise<Unit>(), Double.POSITIVE_INFINITY)
+        }
+        Thread.sleep(100)
+        assertFalse(sleeper.exited)
+        assertFalse(waiter.exited)
     }
 
     @Test
