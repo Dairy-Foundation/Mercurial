@@ -38,6 +38,13 @@ abstract class Fiber<R> @JvmOverloads constructor(
         fun run(fiber: Fiber<R>): R
     }
 
+    /**
+     * The body of a fiber that returns nothing: see [Scope.spawnTask].
+     */
+    fun interface Task {
+        fun run(fiber: Fiber<Unit>)
+    }
+
     internal class Lambda<R>(
         name: String,
         scope: Scope,

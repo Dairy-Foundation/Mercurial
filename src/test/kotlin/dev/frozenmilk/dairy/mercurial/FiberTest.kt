@@ -32,7 +32,7 @@ private fun eventually(timeoutMillis: Long = 2000, what: String, condition: () -
 
 /** Receives numbers on a port, adds them up, and returns the total when it gets a zero. */
 class Adder : Fiber<Int>("adder") {
-    val numbers = eventPort<Int>("numbers", Port.Optional.Optional, Port.Senders.Multiple)
+    val numbers = eventPort<Int>("numbers", Port.Need.Optional, Port.Senders.Multiple)
     val totals = eventSource<Int>("totals")
 
     override fun run(): Int {
@@ -53,7 +53,7 @@ class Feeder : Reactive("feeder") {
 }
 
 class Totals : Reactive("totals") {
-    val input = eventPort<Int>("input", Port.Optional.Optional)
+    val input = eventPort<Int>("input", Port.Need.Optional)
     val seen: MutableList<Int> = Collections.synchronizedList(ArrayList())
 
     init {
@@ -83,7 +83,7 @@ class Partner(name: String) : Reactive(name) {
 }
 
 class Downs : Reactive("downs") {
-    val downs = eventPort<Down>("downs", Port.Optional.Optional, Port.Senders.Multiple)
+    val downs = eventPort<Down>("downs", Port.Need.Optional, Port.Senders.Multiple)
     val seen: MutableList<Down> = Collections.synchronizedList(ArrayList())
 
     init {
@@ -108,7 +108,7 @@ class FiberTest {
             "test",
             workerThreads = 2,
             reporter = { message, _ -> reports += message },
-            timing = Timing(stuckNanos = 30_000_000L, replaceNanos = 60_000_000L),
+            timing = Timing(stuckNanos = 30_000_000L),
         )
         scope = runtime.root.child("test")
     }
@@ -285,16 +285,14 @@ class FiberTest {
     }
 
     @Test
-    fun stuckTurnsGetAReplacementWorker() {
-        val (stuck, others) = scope.build { Oracle() to List(4) { Oracle() } }
-        stuck.stall(300)
-        Thread.sleep(150)
-        // the stuck worker is replaced, so these still get answered while it is stuck
-        val answers = others.map { it.answer() }
-        eventually(500, "answers while one worker is stuck") { answers.all { it.isDone } }
-        assertFalse(stuck.exited)
+    fun stuckTurnsAreReportedWithoutBeingKilled() {
+        val stuck = scope.build { Oracle() }
+        stuck.stall(150)
         eventually(what = "the stuck report") { reports.any { it.startsWith("stuck: oracle") } }
-        eventually(what = "the replacement report") { reports.any { it.contains("started a replacement") } }
+        assertFalse(stuck.exited)
+        // it carries on once the handler returns
+        val answer = stuck.answer()
+        eventually(what = "the answer after the stall") { answer.isDone }
     }
 
     @Test

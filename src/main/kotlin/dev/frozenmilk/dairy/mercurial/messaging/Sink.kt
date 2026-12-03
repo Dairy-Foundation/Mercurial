@@ -15,8 +15,8 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Messages sent to a sink whose owner has exited are discarded.
  *
- * Users create [MPSCSink]s and [SignalSink]s through their process's factories.
- * Ports hide their sinks, which may be single-producer.
+ * Processes create [MPSCSink]s and [SignalSink]s through their factories, or get them from `subscribe`.
+ * Ports hide their sinks, so only connected sources can send to them.
  */
 sealed class Sink<MSG : Any>(val owner: Process) {
     @get:JvmSynthetic
@@ -127,25 +127,4 @@ class MPSCSink<MSG : Any> internal constructor(owner: Process) : Sink<MSG>(owner
     override fun pollInternal(): Any? = mpsc.pollInternal()
 
     override fun isEmpty() = mpsc.isEmpty()
-}
-
-/**
- * Keeps every message, in order, from exactly one producer thread at a time.
- *
- * Only used behind ports that accept a single sender:
- * [Subscription.disconnect] only frees the port once the old sender has let go,
- * so two sources never send at once.
- */
-internal class SPSCSink<MSG : Any>(owner: Process) : Sink<MSG>(owner) {
-    private val spsc = SPSC<MSG>()
-
-    override fun send(message: MSG) {
-        if (owner.exited) return
-        // SPSC publishes with a volatile store, so it is ordered before the read of interest
-        spsc.send(message)
-        wakeIfInterested()
-    }
-
-    override fun poll(): MSG? = spsc.poll()
-    override fun isEmpty() = spsc.isEmpty()
 }

@@ -73,7 +73,7 @@ sealed class Source<MSG : Any>(val owner: Process, val name: String) {
     internal open fun deliverAll(message: MSG) {
         var i = 0
         while (i < size) {
-            subscriptions[i]!!.port.sink.send(message)
+            subscriptions[i]!!.target.send(message)
             i++
         }
     }
@@ -119,7 +119,7 @@ open class SignalSource<MSG : Any> internal constructor(
     }
 
     final override fun onAdded(subscription: Subscription<MSG>) {
-        subscription.port.sink.send(latest ?: return)
+        subscription.target.send(latest ?: return)
     }
 }
 

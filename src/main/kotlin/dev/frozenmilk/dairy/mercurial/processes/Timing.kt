@@ -32,10 +32,6 @@ class Timing @JvmOverloads constructor(
      */
     val stuckNanos: Long = 50_000_000L,
     /**
-     * A turn running this long gets its worker replaced.
-     */
-    val replaceNanos: Long = 100_000_000L,
-    /**
      * Live fibers above this are reported (not refused): fibers are usually being started faster
      * than they finish.
      */

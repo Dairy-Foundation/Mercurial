@@ -1,15 +1,15 @@
 package dev.frozenmilk.dairy.mercurial.processes
 
-import dev.frozenmilk.dairy.mercurial.messaging.AddSub
 import dev.frozenmilk.dairy.mercurial.messaging.Down
 import dev.frozenmilk.dairy.mercurial.messaging.EventPort
 import dev.frozenmilk.dairy.mercurial.messaging.EventSource
 import dev.frozenmilk.dairy.mercurial.messaging.Port
-import dev.frozenmilk.dairy.mercurial.messaging.RemoveSub
 import dev.frozenmilk.dairy.mercurial.messaging.SignalPort
 import dev.frozenmilk.dairy.mercurial.messaging.SignalSource
 import dev.frozenmilk.dairy.mercurial.messaging.Source
 import dev.frozenmilk.dairy.mercurial.messaging.Subscription
+import dev.frozenmilk.dairy.mercurial.messaging.connect
+import java.util.function.Function
 import java.util.function.Supplier
 
 /**
@@ -25,7 +25,6 @@ class Scope internal constructor(
     val parent: Scope?,
     val runtime: Runtime,
     val dispatcher: ReactiveDispatcher,
-    private val transient: Boolean,
 ) {
     enum class State {
         /**
@@ -72,13 +71,10 @@ class Scope internal constructor(
      */
     @JvmOverloads
     fun child(name: String, dispatcher: ReactiveDispatcher = this.dispatcher): Scope =
-        newChild(name, dispatcher, transient = false)
-
-    private fun newChild(name: String, dispatcher: ReactiveDispatcher, transient: Boolean): Scope =
         synchronized(lock) {
             check(_state === State.Open) { "scope '${this.name}' is $_state, and can't take new children" }
             runtime.watch(dispatcher)
-            Scope(name, this, runtime, dispatcher, transient).also { children += it }
+            Scope(name, this, runtime, dispatcher).also { children += it }
         }
 
     private fun removeChild(child: Scope) {
@@ -97,6 +93,8 @@ class Scope internal constructor(
      * and the exception is rethrown.
      *
      * Works whether or not this scope already has running processes.
+     *
+     * @return what [block] returned
      */
     @IgnorableReturnValue
     fun <T> build(block: Supplier<T>): T {
@@ -116,35 +114,69 @@ class Scope internal constructor(
     }
 
     /**
-     * [build], for creating one process.
+     * [build], for a block that returns nothing: `scope.build(() -> { new A(); new B(); })`.
      */
-    fun <P : Process> spawn(block: Supplier<P>): P = build(block)
-
-    /**
-     * Builds [block] in a new child scope of its own,
-     * which closes itself (releasing its ledger) when its last process exits.
-     */
-    fun <P : Process> spawnScoped(name: String, block: Supplier<P>): P {
-        val child = newChild(name, dispatcher, transient = true)
-        try {
-            return child.build(block)
-        } finally {
-            child.closeIfEmpty()
-        }
+    fun build(block: Runnable) {
+        val _ = build(Supplier { block.run() })
     }
 
     /**
-     * Spawns a fiber running [body] on a pooled thread.
+     * [build], for Kotlin: `scope.build { Lift() }`.
      */
+    @JvmSynthetic
     @IgnorableReturnValue
-    fun <R> spawnFiber(name: String, body: Fiber.Body<R>): Fiber<R> = spawnFiber(name, false, body)
+    fun <T> build(block: () -> T): T = build(Supplier(block))
 
     /**
-     * Spawns a fiber running [body], on a thread of its own if [dedicated].
+     * Spawns a fiber running [body] on a pooled thread, and returns it.
+     * [Fiber.result] completes with what [body] returns.
      */
+    @JvmOverloads
     @IgnorableReturnValue
-    fun <R> spawnFiber(name: String, dedicated: Boolean, body: Fiber.Body<R>): Fiber<R> =
-        spawn { Fiber.Lambda(name, this, dedicated, body) }
+    fun <R> spawnFiber(name: String, dedicated: Boolean = false, body: Fiber.Body<R>): Fiber<R> =
+        build { Fiber.Lambda(name, this, dedicated, body) }
+
+    /**
+     * [spawnFiber], for Kotlin: `scope.spawnFiber("score") { f -> f.sleep(200.0) }`.
+     */
+    @JvmSynthetic
+    @IgnorableReturnValue
+    fun <R> spawnFiber(name: String, dedicated: Boolean = false, body: (Fiber<R>) -> R): Fiber<R> =
+        spawnFiber(name, dedicated, Fiber.Body(body))
+
+    /**
+     * Spawns a fiber that returns nothing, on a pooled thread (or its own if [dedicated]).
+     * For Java, where a [spawnFiber] body would have to `return null`.
+     */
+    @JvmOverloads
+    @IgnorableReturnValue
+    fun spawnTask(name: String, dedicated: Boolean = false, task: Fiber.Task): Fiber<Unit> =
+        spawnFiber(name, dedicated, Fiber.Body { task.run(it) })
+
+    //
+    // derived sources
+    //
+
+    /**
+     * A reactive that applies [function] to every value [source] publishes, publishing each result
+     * on the returned source. Returning null drops that value, so it filters as well as maps.
+     *
+     * Created in the build currently open for this scope, or in a build of its own.
+     * [function] runs on the transform's own turn: keep it fast and free of shared state.
+     * If it throws, the transform fails like any process.
+     */
+    fun <I : Any, O : Any> transform(name: String, source: SignalSource<I>, function: Function<I, O?>): SignalSource<O> =
+        inBuild { SignalTransform(name, this, source, function) }.output
+
+    /**
+     * [transform], for every event [source] publishes.
+     */
+    fun <I : Any, O : Any> transform(name: String, source: EventSource<I>, function: Function<I, O?>): EventSource<O> =
+        inBuild { EventTransform(name, this, source, function) }.output
+
+    private fun <T> inBuild(block: () -> T): T =
+        if (BuildWindow.currentOrNull()?.scope === this) block()
+        else build(block)
 
     //
     // processes
@@ -171,22 +203,7 @@ class Scope internal constructor(
                 process.scopeIndex = -1
             }
             lock.notifyAll()
-            if (processes.isNotEmpty()) false
-            else when (_state) {
-                State.Closing -> true
-                State.Open -> transient.also { if (it) _state = State.Closing }
-                State.Closed -> false
-            }
-        }
-        if (finish) finishClose()
-    }
-
-    private fun closeIfEmpty() {
-        val finish = synchronized(lock) {
-            if (_state === State.Open && processes.isEmpty()) {
-                _state = State.Closing
-                true
-            } else false
+            processes.isEmpty() && _state === State.Closing
         }
         if (finish) finishClose()
     }
@@ -206,27 +223,12 @@ class Scope internal constructor(
 
     /**
      * Safe from any thread.
-     *
-     * 1. Add to the port's list (throws if a single-sender port is taken).
-     * 2. Ask the source's owner to attach it.
-     * 3. If either owner has exited, undo: either their exit saw this, or we see their exit.
      */
-    private fun <MSG : Any> connectAny(source: Source<MSG>, port: Port<MSG>): Subscription<MSG> {
-        val subscription = Subscription(source, port)
-        port.add(subscription)
-        val owner = source.owner
-        owner.sendControl(AddSub(subscription))
-        if (owner.exited) subscription.removeFromPort()
-        if (port.owner.exited) {
-            subscription.removeFromPort()
-            owner.sendControl(RemoveSub(subscription))
-        }
-        return subscription
-    }
+    private fun <MSG : Any> connectAny(source: Source<MSG>, port: Port<MSG>): Subscription<MSG> =
+        connect(source, port.sink)
 
     /**
      * Sends a [Down] into [port] when [target] exits: exactly once, and straight away if it already has.
-     * The port must accept multiple senders.
      */
     @IgnorableReturnValue
     fun monitor(target: Process, port: Port<Down>): Monitor = Monitor.start(target, port.sink)

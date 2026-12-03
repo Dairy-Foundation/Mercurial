@@ -105,6 +105,10 @@ abstract class Adapter @JvmOverloads constructor(
 
     protected fun stopWakingOn(port: Port<*>) = stopWakingOn(port.sink)
 
+    override fun onSinkReleased(sink: Sink<*>) {
+        wakeMask = wakeMask and (1L shl sink.slot).inv()
+    }
+
     final override fun wake() {
         if (status !== Alive) return
         pending = true

@@ -15,6 +15,8 @@ import dev.frozenmilk.dairy.mercurial.messaging.SignalSink
 import dev.frozenmilk.dairy.mercurial.messaging.SignalSource
 import dev.frozenmilk.dairy.mercurial.messaging.Sink
 import dev.frozenmilk.dairy.mercurial.messaging.Source
+import dev.frozenmilk.dairy.mercurial.messaging.Subscription
+import dev.frozenmilk.dairy.mercurial.messaging.connect
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.properties.PropertyDelegateProvider
 import kotlin.properties.ReadOnlyProperty
@@ -85,6 +87,9 @@ abstract class Process @JvmOverloads constructor(
 
     private val sinks = arrayOfNulls<Sink<*>>(64)
     private var usedSlots = 0L
+
+    // this process's own dynamic inputs, by slot (ports keep their subscriptions themselves)
+    private var subscribed: Array<Subscription<*>?>? = null
     private var sources: ArrayList<Source<*>>? = null
     private var applyingControl = false
 
@@ -234,6 +239,9 @@ abstract class Process @JvmOverloads constructor(
         }
         // our ports: their sources must stop sending
         for (sink in sinks) sink?.port?.ownerExited()
+        // our dynamic inputs: their sources must stop sending too
+        subscribed?.forEach { it?.disconnect() }
+        subscribed = null
         if (reason is ExitReason.Failed) scope.runtime.report("$name failed", reason.error)
         scope.exited(this)
     }
@@ -328,6 +336,26 @@ abstract class Process @JvmOverloads constructor(
 
     @JvmSynthetic
     internal fun sinkAt(slot: Int): Sink<*>? = sinks[slot]
+
+    /**
+     * Frees [sink]'s slot for reuse. Owner context only.
+     * Anything still sent to [sink] afterwards goes nowhere.
+     */
+    private fun releaseSink(sink: Sink<*>) {
+        val slot = sink.slot
+        if (sinks[slot] !== sink) return
+        val keep = (1L shl slot).inv()
+        interest = interest and keep
+        usedSlots = usedSlots and keep
+        sinks[slot] = null
+        onSinkReleased(sink)
+    }
+
+    /**
+     * Called in owner context when a sink created by [subscribe] is released,
+     * so a process type can forget anything it kept about it.
+     */
+    protected open fun onSinkReleased(sink: Sink<*>) {}
 
     /**
      * Owner context only. Sets which sinks wake this process (the control sink always does).
@@ -436,6 +464,49 @@ abstract class Process @JvmOverloads constructor(
     }
 
     //
+    // dynamic inputs
+    //
+
+    /**
+     * Owner context only. Connects [source] to a new private sink of this process, and returns it.
+     * Every message published from now on arrives there, until [unsubscribe] or this process exits.
+     */
+    protected fun <MSG : Any> subscribe(source: EventSource<MSG>): MPSCSink<MSG> =
+        subscribeInto(MPSCSink(this), source)
+
+    /**
+     * Owner context only. Connects [source] to a new private sink of this process, which keeps
+     * only the latest value, and returns it. It receives the source's latest value straight away.
+     */
+    protected fun <MSG : Any> subscribe(source: SignalSource<MSG>): SignalSink<MSG> =
+        subscribeInto(SignalSink(this), source)
+
+    private fun <MSG : Any, S : Sink<MSG>> subscribeInto(sink: S, source: Source<MSG>): S {
+        val table = subscribed ?: arrayOfNulls<Subscription<*>>(64).also { subscribed = it }
+        table[sink.slot] = connect(source, sink)
+        return sink
+    }
+
+    /**
+     * Owner context only. Disconnects a sink [subscribe] returned, and frees its slot.
+     * Does nothing for any other sink.
+     */
+    protected fun unsubscribe(sink: Sink<*>) {
+        checkInContext("unsubscribe")
+        val table = subscribed ?: return
+        val subscription = table[sink.slot] ?: return
+        if (subscription.target !== sink) return
+        table[sink.slot] = null
+        subscription.disconnect()
+        releaseSink(sink)
+    }
+
+    /**
+     * Whether [sink] is one [subscribe] returned and that is still connected.
+     */
+    protected fun isSubscribed(sink: Sink<*>): Boolean = subscribed?.get(sink.slot)?.target === sink
+
+    //
     // factories
     //
 
@@ -452,16 +523,16 @@ abstract class Process @JvmOverloads constructor(
     @JvmOverloads
     protected fun <MSG : Any> eventPort(
         name: String,
-        optional: Port.Optional = Port.Optional.Required,
+        need: Port.Need = Port.Need.Required,
         senders: Port.Senders = Port.Senders.Single,
-    ) = EventPort<MSG>(name, this, optional, senders)
+    ) = EventPort<MSG>(name, this, need, senders)
 
     @JvmOverloads
     protected fun <MSG : Any> signalPort(
         name: String,
-        optional: Port.Optional = Port.Optional.Required,
+        need: Port.Need = Port.Need.Required,
         senders: Port.Senders = Port.Senders.Single,
-    ) = SignalPort<MSG>(name, this, optional, senders)
+    ) = SignalPort<MSG>(name, this, need, senders)
 
     protected fun <MSG : Any> eventSource(name: String): EventSource<MSG> {
         checkInContext("create a source")
@@ -481,11 +552,11 @@ abstract class Process @JvmOverloads constructor(
      */
     @JvmSynthetic
     protected fun <MSG : Any> eventPort(
-        optional: Port.Optional = Port.Optional.Required,
+        need: Port.Need = Port.Need.Required,
         senders: Port.Senders = Port.Senders.Single,
     ) = PropertyDelegateProvider<Process, ReadOnlyProperty<Process, EventPort<MSG>>> { thisRef, property ->
         require(thisRef === this) { "port '${property.name}' must belong to its owner, $name" }
-        val port = eventPort<MSG>(property.name, optional, senders)
+        val port = eventPort<MSG>(property.name, need, senders)
         ReadOnlyProperty { _, _ -> port }
     }
 
@@ -494,11 +565,11 @@ abstract class Process @JvmOverloads constructor(
      */
     @JvmSynthetic
     protected fun <MSG : Any> signalPort(
-        optional: Port.Optional = Port.Optional.Required,
+        need: Port.Need = Port.Need.Required,
         senders: Port.Senders = Port.Senders.Single,
     ) = PropertyDelegateProvider<Process, ReadOnlyProperty<Process, SignalPort<MSG>>> { thisRef, property ->
         require(thisRef === this) { "port '${property.name}' must belong to its owner, $name" }
-        val port = signalPort<MSG>(property.name, optional, senders)
+        val port = signalPort<MSG>(property.name, need, senders)
         ReadOnlyProperty { _, _ -> port }
     }
 

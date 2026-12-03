@@ -53,7 +53,7 @@ class Runtime @JvmOverloads constructor(
     /**
      * The root scope. Core services are built here, with the main and opmode scopes below it.
      */
-    val root = Scope(name, null, this, dispatcher, transient = false)
+    val root = Scope(name, null, this, dispatcher)
 
     val clock: ClockDaemon = root.build { ClockDaemon(clockHost, time, root) }
 

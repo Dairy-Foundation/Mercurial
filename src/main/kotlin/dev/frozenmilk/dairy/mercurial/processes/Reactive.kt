@@ -1,10 +1,12 @@
 package dev.frozenmilk.dairy.mercurial.processes
 
+import dev.frozenmilk.dairy.mercurial.messaging.EventSource
 import dev.frozenmilk.dairy.mercurial.messaging.Handler
 import dev.frozenmilk.dairy.mercurial.messaging.MPSC
 import dev.frozenmilk.dairy.mercurial.messaging.MPSCSink
 import dev.frozenmilk.dairy.mercurial.messaging.Port
 import dev.frozenmilk.dairy.mercurial.messaging.Promise
+import dev.frozenmilk.dairy.mercurial.messaging.SignalSource
 import dev.frozenmilk.dairy.mercurial.messaging.Sink
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Consumer
@@ -269,7 +271,35 @@ abstract class Reactive @JvmOverloads constructor(
     }
 
     /**
-     * Owner context only. Stops handling [sink]. Its messages wait until it is handled again.
+     * Owner context only. Subscribes to [source], and handles every message it publishes from now on
+     * with [handler], until [unlisten] or this process exits.
+     *
+     * @return the private sink the messages arrive on: pass it to [unlisten] to stop
+     */
+    @IgnorableReturnValue
+    protected fun <MSG : Any> listen(source: EventSource<MSG>, handler: Handler<MSG>): Sink<MSG> {
+        val sink = subscribe(source)
+        listen(sink, handler)
+        return sink
+    }
+
+    /**
+     * Owner context only. Subscribes to [source], and handles its latest value with [handler]
+     * (straight away, then on every change), until [unlisten] or this process exits.
+     *
+     * @return the private sink the values arrive on: pass it to [unlisten] to stop
+     */
+    @IgnorableReturnValue
+    protected fun <MSG : Any> listen(source: SignalSource<MSG>, handler: Handler<MSG>): Sink<MSG> {
+        val sink = subscribe(source)
+        listen(sink, handler)
+        return sink
+    }
+
+    /**
+     * Owner context only. Stops handling [sink].
+     * A sink from listening to a source is disconnected and released;
+     * any other sink keeps its messages until it is handled again.
      */
     protected fun unlisten(sink: Sink<*>) {
         checkInContext("unlisten")
@@ -278,6 +308,7 @@ abstract class Reactive @JvmOverloads constructor(
         handlers[sink.slot] = null
         handledMask = handledMask and (1L shl sink.slot).inv()
         val _ = updateInterest(handledMask)
+        if (isSubscribed(sink)) unsubscribe(sink)
     }
 
     protected fun unlisten(port: Port<*>) {

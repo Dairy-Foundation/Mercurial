@@ -2,7 +2,7 @@ package dev.frozenmilk.dairy.mercurial
 
 import dev.frozenmilk.dairy.mercurial.messaging.Down
 import dev.frozenmilk.dairy.mercurial.messaging.Port
-import dev.frozenmilk.dairy.mercurial.messaging.Port.Optional.*
+import dev.frozenmilk.dairy.mercurial.messaging.Port.Need.*
 import dev.frozenmilk.dairy.mercurial.messaging.Port.Senders.*
 import dev.frozenmilk.dairy.mercurial.messaging.Source
 import dev.frozenmilk.dairy.mercurial.processes.Adapter
@@ -77,10 +77,10 @@ class Publisher : Reactive("publisher") {
 
 class Subscriber(
     name: String = "subscriber",
-    optional: Port.Optional = Required,
+    need: Port.Need = Required,
     senders: Port.Senders = Single,
 ) : Reactive(name) {
-    val input by eventPort<Int>(optional, senders)
+    val input by eventPort<Int>(need, senders)
     val latest by signalPort<String>(Optional)
     val received: MutableList<Int> = Collections.synchronizedList(ArrayList())
     val latestSeen: MutableList<String> = Collections.synchronizedList(ArrayList())
@@ -245,7 +245,7 @@ class CoreTest {
     @Test
     fun singleSenderPortHandsOver() {
         val (a, b, sub) = scope.build {
-            Triple(Publisher(), Publisher(), Subscriber(optional = Optional))
+            Triple(Publisher(), Publisher(), Subscriber(need = Optional))
         }
         val first = scope.connect(a.out, sub.input)
         try {
@@ -254,9 +254,10 @@ class CoreTest {
         } catch (_: IllegalStateException) {
         }
         first.disconnect()
-        eventually(what = "the old sender to let go") { sub.input.senderCount == 0 }
-        eventually(what = "the old source to empty") { a.lastSubscribers.get() == 1 }
+        // the port is free at once
+        assertEquals(0, sub.input.senderCount)
         scope.connect(b.out, sub.input)
+        eventually(what = "the old source to empty") { a.lastSubscribers.get() == 1 }
         b.emit(7)
         eventually(what = "the new sender's message") { sub.received == listOf(7) }
     }
@@ -291,7 +292,7 @@ class CoreTest {
 
     @Test
     fun connectingToADeadSourceDoesNothing() {
-        val (pub, sub) = scope.build { Publisher() to Subscriber(optional = Optional) }
+        val (pub, sub) = scope.build { Publisher() to Subscriber(need = Optional) }
         pub.kill()
         eventually(what = "the publisher to exit") { pub.exited }
         scope.connect(pub.out, sub.input)
@@ -389,21 +390,5 @@ class CoreTest {
         assertTrue(child.close().isEmpty())
         assertEquals(listOf(2, 1), order.toList())
         assertEquals(Scope.State.Closed, child.state)
-    }
-
-    @Test
-    fun spawnScopedClosesWhenItsProcessExits() {
-        val released = AtomicBoolean()
-        val counter = scope.spawnScoped("short") {
-            BuildCounter(released)
-        }
-        counter.kill()
-        eventually(what = "the scoped ledger") { released.get() }
-    }
-}
-
-class BuildCounter(released: AtomicBoolean) : Reactive("short") {
-    init {
-        scope.onClose { released.set(true) }
     }
 }

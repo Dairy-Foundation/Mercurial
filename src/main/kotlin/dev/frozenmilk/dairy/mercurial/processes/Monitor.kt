@@ -1,7 +1,6 @@
 package dev.frozenmilk.dairy.mercurial.processes
 
 import dev.frozenmilk.dairy.mercurial.messaging.Down
-import dev.frozenmilk.dairy.mercurial.messaging.SPSCSink
 import dev.frozenmilk.dairy.mercurial.messaging.Sink
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -34,10 +33,6 @@ class Monitor private constructor(
 
     internal companion object {
         fun start(target: Process, sink: Sink<Down>): Monitor {
-            // Downs from different targets arrive from different threads
-            require(sink !is SPSCSink<*>) {
-                "monitor into an event sink, a signal sink, or a port that accepts multiple senders"
-            }
             val monitor = Monitor(target, sink)
             if (!target.watch(monitor)) monitor.deliver(target.status as ExitReason)
             return monitor

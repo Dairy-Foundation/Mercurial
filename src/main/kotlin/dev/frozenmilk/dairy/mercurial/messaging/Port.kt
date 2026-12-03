@@ -16,7 +16,7 @@ import dev.frozenmilk.dairy.mercurial.processes.Process
 sealed class Port<MSG : Any>(
     val name: String,
     val owner: Process,
-    val optional: Optional,
+    val need: Need,
     val senders: Senders,
 ) {
     @get:JvmSynthetic
@@ -38,7 +38,7 @@ sealed class Port<MSG : Any>(
     internal fun add(subscription: Subscription<MSG>) {
         synchronized(this) {
             check(senders !== Senders.Single || subscriptions.isEmpty()) {
-                "port '$this' accepts a single sender, and already has one (or is still disconnecting it)"
+                "port '$this' accepts a single sender, and already has one"
             }
             subscriptions.add(subscription)
         }
@@ -67,14 +67,14 @@ sealed class Port<MSG : Any>(
 
     @JvmSynthetic
     internal fun check() = synchronized(this) {
-        check(optional !== Optional.Required || subscriptions.isNotEmpty()) {
+        check(need !== Need.Required || subscriptions.isNotEmpty()) {
             "port '$this' is required, but nothing is connected to it"
         }
     }
 
     override fun toString() = "${owner.name}.$name"
 
-    enum class Optional {
+    enum class Need {
         /**
          * At least one source must be connected before the process starts.
          */
@@ -88,7 +88,7 @@ sealed class Port<MSG : Any>(
 
     enum class Senders {
         /**
-         * At most one source may be connected at a time.
+         * At most one source may be connected at a time: connecting a second is an error.
          */
         Single,
 
@@ -105,9 +105,9 @@ sealed class Port<MSG : Any>(
 class SignalPort<MSG : Any> internal constructor(
     name: String,
     owner: Process,
-    optional: Optional = Optional.Required,
+    need: Need = Need.Required,
     senders: Senders = Senders.Single,
-) : Port<MSG>(name, owner, optional, senders) {
+) : Port<MSG>(name, owner, need, senders) {
     override val sink = SignalSink<MSG>(owner).also { it.port = this }
 
     /**
@@ -120,16 +120,13 @@ class SignalPort<MSG : Any> internal constructor(
 }
 
 /**
- * A port that keeps every message, in order.
+ * A port that keeps every message, in order, from any number of senders.
  */
 class EventPort<MSG : Any> internal constructor(
     name: String,
     owner: Process,
-    optional: Optional = Optional.Required,
+    need: Need = Need.Required,
     senders: Senders = Senders.Single,
-) : Port<MSG>(name, owner, optional, senders) {
-    override val sink: Sink<MSG> = when (senders) {
-        Senders.Single -> SPSCSink<MSG>(owner)
-        Senders.Multiple -> MPSCSink<MSG>(owner)
-    }.also { it.port = this }
+) : Port<MSG>(name, owner, need, senders) {
+    override val sink: Sink<MSG> = MPSCSink<MSG>(owner).also { it.port = this }
 }

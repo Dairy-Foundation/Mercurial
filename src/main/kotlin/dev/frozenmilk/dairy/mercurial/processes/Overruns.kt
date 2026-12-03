@@ -92,11 +92,8 @@ class StuckTrace internal constructor(thread: Thread) : Throwable("stack of ${th
  *
  * 1. If it woke more than [Timing.pauseNanos] late, the whole system paused: record it, judge nothing.
  * 2. A turn or step that has run [Timing.stuckNanos] is reported once, with its thread's stack.
- * 3. A turn that has run [Timing.replaceNanos] has its worker's run-next reactive rescued,
- *    and a replacement worker started.
  *
- * It never kills: a stuck process stays running, so no other thread can pick it up.
- * Killing is the scope's job.
+ * It only observes: it never kills or reschedules anything. Killing is the scope's job.
  */
 internal class Sampler(
     host: Host,
@@ -105,7 +102,6 @@ internal class Sampler(
 ) : Adapter("sampler", host, scope) {
     private class Seen {
         var reported = -1L
-        var replaced = -1L
     }
 
     private val timing = runtime.timing
@@ -128,7 +124,7 @@ internal class Sampler(
 
     private fun sample(t: Long) {
         for (dispatcher in runtime.dispatchers) {
-            for (worker in dispatcher.workerSnapshot) {
+            for (worker in dispatcher.workers) {
                 val seq = worker.turnSeq
                 val started = worker.turnStartedAt
                 // a different turn started while we were reading
@@ -140,15 +136,6 @@ internal class Sampler(
                 if (s.reported != seq) {
                     s.reported = seq
                     runtime.report("stuck: $what has been in one turn for ${ms(elapsed)} on ${worker.name}", StuckTrace(worker))
-                }
-                if (elapsed >= timing.replaceNanos && s.replaced != seq) {
-                    s.replaced = seq
-                    dispatcher.rescue(worker)
-                    if (dispatcher.addReplacement()) {
-                        runtime.report("dispatcher '${dispatcher.name}': started a replacement for ${worker.name}, stuck in $what", null)
-                    } else {
-                        runtime.report("dispatcher '${dispatcher.name}': pool exhausted, $what is stuck on ${worker.name}", null)
-                    }
                 }
             }
         }
