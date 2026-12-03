@@ -56,8 +56,11 @@ class ClockDaemon internal constructor(
         @JvmSynthetic
         internal fun fire(now: Long): Boolean {
             if (cancelled || destination.owner.exited) return false
-            @Suppress("UNCHECKED_CAST")
-            (destination as Sink<Any>).send(message)
+            // a coalescing message still waiting to run isn't sent again
+            if (message !is Coalescing || message.tryQueue()) {
+                @Suppress("UNCHECKED_CAST")
+                (destination as Sink<Any>).send(message)
+            }
             if (period == 0L) return false
             // fixed rate, skipping missed periods
             deadline += ((now - deadline) / period + 1) * period

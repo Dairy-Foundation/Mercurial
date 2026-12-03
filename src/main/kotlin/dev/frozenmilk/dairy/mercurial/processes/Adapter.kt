@@ -2,7 +2,9 @@ package dev.frozenmilk.dairy.mercurial.processes
 
 import dev.frozenmilk.dairy.mercurial.messaging.MPSCSink
 import dev.frozenmilk.dairy.mercurial.messaging.Port
+import dev.frozenmilk.dairy.mercurial.messaging.Promise
 import dev.frozenmilk.dairy.mercurial.messaging.Sink
+import java.util.function.Supplier
 
 /**
  * The edge between the process model and something the runtime doesn't control:
@@ -75,6 +77,14 @@ abstract class Adapter @JvmOverloads constructor(
     }
 
     /**
+     * Runs [question] on the host's thread before this adapter's next step,
+     * and completes the returned promise with its result. Safe from any thread.
+     * If [question] throws, the promise fails and this adapter carries on.
+     * If this adapter has exited, or exits before answering, the promise fails with [ProcessExited].
+     */
+    fun <R> ask(question: Supplier<R>): Promise<R> = ask(this, work, question)
+
+    /**
      * Owner context only. Messages on [sink] wake this adapter, so it steps before its deadline.
      */
     protected fun wakeOn(sink: Sink<*>) {
@@ -101,7 +111,10 @@ abstract class Adapter @JvmOverloads constructor(
         host.signal()
     }
 
-    final override fun onStart() = host.join(this)
+    final override fun onStart() {
+        scope.runtime.watch(host)
+        host.join(this)
+    }
 
     /**
      * Also interrupts this adapter's current step if it is blocked, which ends only this adapter.
@@ -113,9 +126,13 @@ abstract class Adapter @JvmOverloads constructor(
     }
 
     override fun onExit(reason: ExitReason) {
-        if (setUp) {
-            setUp = false
-            teardown()
+        try {
+            if (setUp) {
+                setUp = false
+                teardown()
+            }
+        } finally {
+            failUnanswered(this, work, reason)
         }
     }
 

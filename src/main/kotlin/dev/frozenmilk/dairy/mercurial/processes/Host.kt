@@ -50,16 +50,35 @@ class Host @JvmOverloads constructor(
     private var parked = false
 
     /**
-     * The adapter whose code is running, for the context check, kills and samplers.
+     * The adapter whose code is running, for the context check, kills and the sampler.
      */
     @Volatile
     private var current: Adapter? = null
+
+    /**
+     * Incremented each time an adapter's code starts running. Read by the sampler.
+     */
+    @Volatile
+    @JvmSynthetic
+    internal var stepSeq = 0L
+
+    /**
+     * When the running adapter's code started ([System.nanoTime]), or 0 between steps.
+     */
+    @Volatile
+    @JvmSynthetic
+    internal var stepStartedAt = 0L
+
+    @get:JvmSynthetic
+    internal val runningAdapter: Adapter?
+        get() = current
     private val lock = Any()
 
     // host thread only: the adapter whose setup or step threw, recorded before current is cleared
     private var culprit: Adapter? = null
 
-    private val thread = HostThread().apply {
+    @get:JvmSynthetic
+    internal val thread: Thread = HostThread().apply {
         this.priority = priority
         isDaemon = true
     }
@@ -97,9 +116,12 @@ class Host @JvmOverloads constructor(
 
     private fun enter(adapter: Adapter) {
         synchronized(lock) { current = adapter }
+        stepSeq++
+        stepStartedAt = System.nanoTime()
     }
 
     private fun leave() {
+        stepStartedAt = 0L
         synchronized(lock) { current = null }
         // any interrupt was meant for the adapter that just ran
         Thread.interrupted()

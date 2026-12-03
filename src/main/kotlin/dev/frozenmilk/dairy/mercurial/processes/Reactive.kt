@@ -4,8 +4,11 @@ import dev.frozenmilk.dairy.mercurial.messaging.Handler
 import dev.frozenmilk.dairy.mercurial.messaging.MPSC
 import dev.frozenmilk.dairy.mercurial.messaging.MPSCSink
 import dev.frozenmilk.dairy.mercurial.messaging.Port
+import dev.frozenmilk.dairy.mercurial.messaging.Promise
 import dev.frozenmilk.dairy.mercurial.messaging.Sink
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.function.Consumer
+import java.util.function.Supplier
 
 /**
  * A process that runs short turns on a shared [ReactiveDispatcher] whenever a sink it handles
@@ -52,6 +55,12 @@ abstract class Reactive @JvmOverloads constructor(
 
     private val work: MPSCSink<Runnable> = eventSink()
 
+    /**
+     * Slow-turn bookkeeping, touched only by the worker that just finished one of this process's turns.
+     */
+    @JvmSynthetic
+    internal val slowTurns = SlowTurns()
+
     init {
         dispatcher.increment()
         counted = true
@@ -85,7 +94,13 @@ abstract class Reactive @JvmOverloads constructor(
             counted = false
             dispatcher.decrement()
         }
+        failUnanswered(this, work, reason)
     }
+
+    /**
+     * What overrun reports call this process. [StateMachine] adds its current mode.
+     */
+    open fun describe(): String = name
 
     /**
      * Runs one turn on the calling worker.
@@ -196,10 +211,26 @@ abstract class Reactive @JvmOverloads constructor(
 
     /**
      * Runs [action] on this process every [periodMillis].
+     * If this process falls behind, it accumulates one pending run, not a backlog.
      */
     @IgnorableReturnValue
     fun every(periodMillis: Double, action: Runnable): ClockDaemon.Timer =
-        scope.clock.sendEvery(periodMillis, work, action)
+        scope.clock.sendEvery(periodMillis, work, CoalescedAction(action))
+
+    /**
+     * Runs [question] on this process's next turn, and completes the returned promise with its result.
+     * Safe from any thread. If [question] throws, the promise fails and this process carries on.
+     * If this process has exited, or exits before answering, the promise fails with [ProcessExited].
+     */
+    fun <R> ask(question: Supplier<R>): Promise<R> = ask(this, work, question)
+
+    /**
+     * Owner context only. Runs [handler] on this process's turn once [promise] is done.
+     */
+    protected fun <T> onComplete(promise: Promise<T>, handler: Consumer<Promise<T>>) {
+        checkInContext("wait for a promise")
+        promise.whenDone { done -> sendWork { handler.accept(done) } }
+    }
 
     /**
      * Runs at the end of every turn: when its sinks are empty, and when its timeslice runs out.

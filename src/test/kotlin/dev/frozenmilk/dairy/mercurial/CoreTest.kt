@@ -303,7 +303,7 @@ class CoreTest {
         val (counter, watcher) = scope.build {
             val counter = Counter()
             val watcher = Watcher()
-            scope.connect(counter.monitors, watcher.downs)
+            scope.monitor(counter, watcher.downs)
             counter to watcher
         }
         Thread { counter.kill() }.start()

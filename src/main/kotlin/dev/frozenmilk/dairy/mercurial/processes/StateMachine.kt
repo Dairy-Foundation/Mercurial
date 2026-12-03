@@ -154,6 +154,8 @@ abstract class StateMachine @JvmOverloads constructor(
         mode.mask = mode.mask and bit.inv()
     }
 
+    override fun describe() = "$name (mode ${current?.label ?: "none"})"
+
     override fun onExit(reason: ExitReason) {
         try {
             current?.doExit(null)

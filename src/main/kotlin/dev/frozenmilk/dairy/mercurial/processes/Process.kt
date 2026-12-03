@@ -37,7 +37,8 @@ import kotlin.properties.ReadOnlyProperty
  * Shared state, and how it is synchronised:
  * - [status]: atomic, written once to start and once to exit;
  * - [interest]: volatile, written only by the owner, read by senders;
- * - the control sink: lock-free, any thread sends, the owner receives.
+ * - the control sink: lock-free, any thread sends, the owner receives;
+ * - the watchers (monitors and links): behind the process's own lock, taken once at exit.
  *
  * Everything else here is owner-confined.
  */
@@ -96,11 +97,9 @@ abstract class Process @JvmOverloads constructor(
         interest = controlBit
     }
 
-    /**
-     * Publishes a [Down] when this process exits.
-     * Connect it to a port to monitor this process.
-     */
-    val monitors: SignalSource<Down> = SignalSource(this, "monitors")
+    // monitors and links to notify on exit; guarded by watcherLock, null once exited
+    private val watcherLock = Any()
+    private var watchers: ArrayList<Any>? = ArrayList(0)
 
     @JvmSynthetic
     internal var scopeIndex = scope.register(this)
@@ -202,15 +201,28 @@ abstract class Process @JvmOverloads constructor(
         } catch (t: Throwable) {
             scope.runtime.report("$name failed while exiting", t)
         }
-        try {
-            monitors.deliverAll(Down(this, reason))
-        } catch (t: Throwable) {
-            scope.runtime.report("$name failed to notify its monitors", t)
+        // monitors get a Down, linked processes follow us out unless this was a normal exit
+        val toNotify = synchronized(watcherLock) {
+            val w = watchers
+            watchers = null
+            w
+        }
+        toNotify?.forEach { watcher ->
+            try {
+                when (watcher) {
+                    is Monitor -> watcher.deliver(reason)
+                    is Link -> {
+                        watcher.partner.forget(watcher.reverse)
+                        if (reason !is ExitReason.Normal) watcher.partner.sendControl(LinkDown(this, reason))
+                    }
+                }
+            } catch (t: Throwable) {
+                scope.runtime.report("$name failed to notify $watcher", t)
+            }
         }
         // our sources: remove every subscription from its port
         sources?.forEach(Source<*>::closeLocal)
         sources = null
-        monitors.closeLocal()
         // drain the control sink once:
         // a connect that raced our exit either lands here, or sees that we exited
         while (true) {
@@ -224,6 +236,79 @@ abstract class Process @JvmOverloads constructor(
         for (sink in sinks) sink?.port?.ownerExited()
         if (reason is ExitReason.Failed) scope.runtime.report("$name failed", reason.error)
         scope.exited(this)
+    }
+
+    //
+    // monitors and links
+    //
+
+    /**
+     * Adds [watcher] to be notified when this exits.
+     *
+     * @return false if this has already exited, and [watcher] wasn't added
+     */
+    @JvmSynthetic
+    internal fun watch(watcher: Any): Boolean = synchronized(watcherLock) {
+        val w = watchers ?: return false
+        w.add(watcher)
+        true
+    }
+
+    @JvmSynthetic
+    internal fun forget(watcher: Any) {
+        synchronized(watcherLock) { watchers?.remove(watcher) }
+    }
+
+    /**
+     * Owner context only. Sends a [Down] to [sink], one of this process's own sinks,
+     * when [target] exits: exactly once, and straight away if it already has.
+     */
+    @IgnorableReturnValue
+    protected fun monitor(target: Process, sink: Sink<Down>): Monitor {
+        checkInContext("monitor")
+        require(sink.owner === this) { "$name can only monitor into its own sinks" }
+        return Monitor.start(target, sink)
+    }
+
+    @IgnorableReturnValue
+    protected fun monitor(target: Process, port: Port<Down>): Monitor {
+        require(port.owner === this) { "$name can only monitor into its own ports" }
+        return monitor(target, port.sink)
+    }
+
+    /**
+     * Owner context only. Links this process with [other]:
+     * when either exits for any reason but [ExitReason.Normal], the other exits with the same reason.
+     * If [other] has already exited abnormally, this process exits at its next drain point.
+     */
+    protected fun link(other: Process) {
+        checkInContext("link")
+        require(other !== this) { "$name can't link to itself" }
+        val mine = Link(other)
+        val theirs = Link(this)
+        mine.reverse = theirs
+        theirs.reverse = mine
+        if (!other.watch(theirs)) {
+            val reason = other.status as ExitReason
+            if (reason !is ExitReason.Normal) sendControl(LinkDown(other, reason))
+            return
+        }
+        if (!watch(mine)) other.forget(theirs)
+    }
+
+    /**
+     * Owner context only. Removes every link between this process and [other].
+     */
+    protected fun unlink(other: Process) {
+        checkInContext("unlink")
+        val mine = synchronized(watcherLock) {
+            watchers?.filter { it is Link && it.partner === other }.orEmpty()
+        }
+        for (link in mine) {
+            link as Link
+            forget(link)
+            other.forget(link.reverse)
+        }
     }
 
     //

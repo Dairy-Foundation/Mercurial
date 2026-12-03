@@ -1,6 +1,7 @@
 package dev.frozenmilk.dairy.mercurial.processes
 
 import dev.frozenmilk.dairy.mercurial.messaging.AddSub
+import dev.frozenmilk.dairy.mercurial.messaging.Down
 import dev.frozenmilk.dairy.mercurial.messaging.EventPort
 import dev.frozenmilk.dairy.mercurial.messaging.EventSource
 import dev.frozenmilk.dairy.mercurial.messaging.Port
@@ -76,6 +77,7 @@ class Scope internal constructor(
     private fun newChild(name: String, dispatcher: ReactiveDispatcher, transient: Boolean): Scope =
         synchronized(lock) {
             check(_state === State.Open) { "scope '${this.name}' is $_state, and can't take new children" }
+            runtime.watch(dispatcher)
             Scope(name, this, runtime, dispatcher, transient).also { children += it }
         }
 
@@ -130,6 +132,19 @@ class Scope internal constructor(
             child.closeIfEmpty()
         }
     }
+
+    /**
+     * Spawns a fiber running [body] on a pooled thread.
+     */
+    @IgnorableReturnValue
+    fun <R> spawnFiber(name: String, body: Fiber.Body<R>): Fiber<R> = spawnFiber(name, false, body)
+
+    /**
+     * Spawns a fiber running [body], on a thread of its own if [dedicated].
+     */
+    @IgnorableReturnValue
+    fun <R> spawnFiber(name: String, dedicated: Boolean, body: Fiber.Body<R>): Fiber<R> =
+        spawn { Fiber.Lambda(name, this, dedicated, body) }
 
     //
     // processes
@@ -208,6 +223,13 @@ class Scope internal constructor(
         }
         return subscription
     }
+
+    /**
+     * Sends a [Down] into [port] when [target] exits: exactly once, and straight away if it already has.
+     * The port must accept multiple senders.
+     */
+    @IgnorableReturnValue
+    fun monitor(target: Process, port: Port<Down>): Monitor = Monitor.start(target, port.sink)
 
     //
     // ledger

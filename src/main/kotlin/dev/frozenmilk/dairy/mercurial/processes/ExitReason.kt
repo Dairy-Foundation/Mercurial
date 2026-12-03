@@ -2,6 +2,14 @@ package dev.frozenmilk.dairy.mercurial.processes
 
 sealed class ExitReason : Process.Status() {
     /**
+     * Finished its work: a fiber whose body returned.
+     * Unlike every other reason, a normal exit doesn't take linked processes down with it.
+     */
+    object Normal : ExitReason() {
+        override fun toString() = "Normal"
+    }
+
+    /**
      * Killed, by [Process.kill], by its scope closing, or by abandoning the build it was created in.
      */
     object Killed : ExitReason() {
@@ -23,6 +31,9 @@ sealed class ExitReason : Process.Status() {
     }
 
     companion object {
+        @JvmField
+        val Normal = ExitReason.Normal
+
         @JvmField
         val Killed = ExitReason.Killed
     }
