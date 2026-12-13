@@ -8,7 +8,7 @@ import kotlin.time.TimeSource
 object Mercurial {
     data class Settings(
         val timeSource: TimeSource = TimeSource.Monotonic,
-        val stackTraces: Boolean = true,
+        val stackTraces: Boolean = DEFAULT_STACK_TRACES,
         val scheduler: Scheduler = Scheduler.Standard(),
     )
 
@@ -28,10 +28,20 @@ object Mercurial {
     val timeSource: TimeSource
         get() = settings.timeSource
 
+    private const val DEFAULT_STACK_TRACES = true
+
+    /**
+     * Read while *building* continuations, which also happens in static initialisers
+     * (e.g. [dev.frozenmilk.dairy.mercurial.continuations.Continuations.unreachable]).
+     * Those can run on threads that never called [initialiseThread],
+     * e.g. when a reflective class scanner calls Class.forName on every class.
+     * Throwing there would permanently fail the class's initialisation,
+     * so this falls back to the default instead.
+     */
     @JvmStatic
     @get:JvmName("stackTraces")
     val stackTraces: Boolean
-        get() = settings.stackTraces
+        get() = settingsThreadLocal.get()?.stackTraces ?: DEFAULT_STACK_TRACES
 
     @JvmStatic
     @get:JvmName("scheduler")
